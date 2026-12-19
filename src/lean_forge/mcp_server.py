@@ -1,0 +1,350 @@
+"""Minimal Stdlib-Only Model Context Protocol (MCP) Server for ``lean-forge``.
+
+Speaks JSON-RPC 2.0 over stdio (supporting both newline-delimited JSON and
+``Content-Length`` framing) with zero external dependencies.
+
+Exposed tools:
+  - ``lean_forge_audit``: Hostile TDB & spec-vacuity audit on Lean 4 source
+  - ``lean_forge_verify``: Audit + ``lean`` + ``leanchecker --fresh`` + ``#print axioms``
+  - ``lean_forge_bundle``: Audit & verify a directory into ``VERIFICATION_MANIFEST.json``
+  - ``lean_forge_self_test``: Run the built-in poisoned-corpus self-test
+  - ``lean_forge_egraph_hints``: Saturate Nat algebraic equivalences and emit Lean ``calc``/``rw`` hints
+"""
+
+from __future__ import annotations
+
+import json
+import sys
+from typing import Any, BinaryIO, Dict, List, Optional, Tuple
+
+from . import __version__
+from .accel import (
+    Const,
+    Expr,
+    RewriteEGraph,
+    Var,
+    binop,
+    standard_nat_algebra_rules,
+)
+from .audit import audit_source, run_poisoned_corpus_self_test
+from .bundle import bundle_directory
+from .verify import LeanVerifier
+
+SERVER_INFO: Dict[str, str] = {
+    "name": "lean-forge-mcp",
+    "version": __version__,
+}
+
+PROTOCOL_VERSION = "2024-11-05"
+
+TOOLS: List[Dict[str, Any]] = [
+    {
+        "name": "lean_forge_audit",
+        "description": "Run hostile proof-integrity and spec-vacuity audit on Lean 4 source code.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "source": {"type": "string", "description": "Lean 4 source code to audit."},
+                "expected_theorems": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional theorem names required to exist.",
+                },
+                "expected_signatures": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional exact normalized theorem signatures that must remain unmodified.",
+                },
+            },
+            "required": ["source"],
+        },
+    },
+    {
+        "name": "lean_forge_verify",
+        "description": "Audit and verify Lean 4 source with lean, leanchecker --fresh, and #print axioms.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "source": {"type": "string", "description": "Lean 4 source code to verify."},
+                "strict_warnings": {"type": "boolean", "default": True},
+                "run_leanchecker": {"type": "boolean", "default": True},
+                "check_axioms": {"type": "boolean", "default": True},
+                "timeout_s": {"type": "number", "default": 60.0},
+            },
+            "required": ["source"],
+        },
+    },
+    {
+        "name": "lean_forge_bundle",
+        "description": "Audit and verify all .lean files in a directory and write VERIFICATION_MANIFEST.json.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "directory": {"type": "string", "description": "Target directory containing .lean files."},
+                "output_dir": {"type": "string", "description": "Optional output directory for manifest."},
+                "max_workers": {"type": "integer", "default": 4},
+                "run_leanchecker": {"type": "boolean", "default": True},
+            },
+            "required": ["directory"],
+        },
+    },
+    {
+        "name": "lean_forge_self_test",
+        "description": "Run the built-in adversarial poisoned-corpus self-test.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {},
+        },
+    },
+    {
+        "name": "lean_forge_egraph_hints",
+        "description": "Check Nat algebraic equivalence with RewriteEGraph and emit Lean 4 rw/calc hints.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "lhs": {"type": "string", "description": "Left-hand arithmetic expression (e.g. '(a + 0) + b')."},
+                "rhs": {"type": "string", "description": "Right-hand arithmetic expression (e.g. 'b + a')."},
+                "max_iters": {"type": "integer", "default": 4},
+            },
+            "required": ["lhs", "rhs"],
+        },
+    },
+]
+
+
+def _parse_arith_expr(text: str) -> Expr:
+    """Minimal recursive-descent parser for ``+``, ``*``, parens, identifiers, and digits."""
+    tokens: List[str] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch.isspace():
+            i += 1
+        elif ch in "+*()":
+            tokens.append(ch)
+            i += 1
+        elif ch.isdigit():
+            j = i
+            while j < n and text[j].isdigit():
+                j += 1
+            tokens.append(text[i:j])
+            i = j
+        elif ch.isalpha() or ch == "_":
+            j = i
+            while j < n and (text[j].isalnum() or text[j] in "_'"):
+                j += 1
+            tokens.append(text[i:j])
+            i = j
+        else:
+            raise ValueError(f"Unsupported token character: {ch!r}")
+
+    pos = [0]
+
+    def _parse_add() -> Expr:
+        left = _parse_mul()
+        while pos[0] < len(tokens) and tokens[pos[0]] == "+":
+            pos[0] += 1
+            right = _parse_mul()
+            left = binop("+", left, right)
+        return left
+
+    def _parse_mul() -> Expr:
+        left = _parse_atom()
+        while pos[0] < len(tokens) and tokens[pos[0]] == "*":
+            pos[0] += 1
+            right = _parse_atom()
+            left = binop("*", left, right)
+        return left
+
+    def _parse_atom() -> Expr:
+        if pos[0] >= len(tokens):
+            raise ValueError("Unexpected end of expression")
+        tok = tokens[pos[0]]
+        if tok == "(":
+            pos[0] += 1
+            inner = _parse_add()
+            if pos[0] >= len(tokens) or tokens[pos[0]] != ")":
+                raise ValueError("Missing closing ')'")
+            pos[0] += 1
+            return inner
+        pos[0] += 1
+        if tok.isdigit():
+            return Const(tok)
+        return Var(tok)
+
+    expr = _parse_add()
+    if pos[0] != len(tokens):
+        raise ValueError(f"Unexpected trailing token: {tokens[pos[0]]!r}")
+    return expr
+
+
+def call_tool(name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
+    """Execute one MCP tool call and return a structured JSON-serializable dict."""
+    if name == "lean_forge_audit":
+        rep = audit_source(
+            str(arguments["source"]),
+            expected_theorems=arguments.get("expected_theorems"),
+            expected_signatures=arguments.get("expected_signatures"),
+        )
+        return rep.to_dict()
+
+    if name == "lean_forge_verify":
+        verifier = LeanVerifier(
+            strict_warnings=bool(arguments.get("strict_warnings", True)),
+            run_leanchecker=bool(arguments.get("run_leanchecker", True)),
+            check_axioms=bool(arguments.get("check_axioms", True)),
+            timeout_s=float(arguments.get("timeout_s", 60.0)),
+        )
+        res = verifier.verify_source(str(arguments["source"]))
+        return res.to_dict()
+
+    if name == "lean_forge_bundle":
+        res = bundle_directory(
+            str(arguments["directory"]),
+            output_dir=arguments.get("output_dir"),
+            max_workers=int(arguments.get("max_workers", 4)),
+            run_leanchecker=bool(arguments.get("run_leanchecker", True)),
+        )
+        return res.to_dict()
+
+    if name == "lean_forge_self_test":
+        return run_poisoned_corpus_self_test()
+
+    if name == "lean_forge_egraph_hints":
+        lhs = _parse_arith_expr(str(arguments["lhs"]))
+        rhs = _parse_arith_expr(str(arguments["rhs"]))
+        eg = RewriteEGraph(standard_nat_algebra_rules())
+        eg.add(lhs)
+        eg.add(rhs)
+        stats = eg.saturate(max_iters=int(arguments.get("max_iters", 4)))
+        eq = eg.are_equivalent(lhs, rhs)
+        return {
+            "equivalent": eq,
+            "rw_hint": eg.emit_lean_rw_hint(lhs, rhs) if eq else None,
+            "calc_hint": eg.emit_lean_calc(lhs, rhs) if eq else None,
+            "stats": stats,
+        }
+
+    raise KeyError(f"Unknown tool: {name}")
+
+
+def handle_rpc_request(req: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Handle one JSON-RPC 2.0 MCP message. Returns ``None`` for notifications."""
+    method = req.get("method")
+    req_id = req.get("id")
+    params = req.get("params") or {}
+
+    if method == "notifications/initialized":
+        return None
+
+    if method == "ping":
+        return {"jsonrpc": "2.0", "id": req_id, "result": {}}
+
+    if method == "initialize":
+        return {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "protocolVersion": PROTOCOL_VERSION,
+                "capabilities": {"tools": {}},
+                "serverInfo": SERVER_INFO,
+            },
+        }
+
+    if method == "tools/list":
+        return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": TOOLS}}
+
+    if method == "tools/call":
+        tool_name = str(params.get("name", ""))
+        tool_args = params.get("arguments") or {}
+        try:
+            payload = call_tool(tool_name, tool_args)
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "content": [{"type": "text", "text": json.dumps(payload, indent=2)}],
+                    "isError": False,
+                },
+            }
+        except Exception as exc:
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "content": [{"type": "text", "text": json.dumps({"error": str(exc)})}],
+                    "isError": True,
+                },
+            }
+
+    if req_id is None:
+        return None
+    return {
+        "jsonrpc": "2.0",
+        "id": req_id,
+        "error": {"code": -32601, "message": f"Method not found: {method}"},
+    }
+
+
+def _read_message(stream: BinaryIO) -> Tuple[Optional[Dict[str, Any]], str]:
+    """Read either a newline-delimited JSON line or a Content-Length framed message."""
+    first = stream.readline()
+    if not first:
+        return None, "jsonl"
+    stripped = first.strip()
+    if not stripped:
+        return _read_message(stream)
+    if stripped.startswith(b"{"):
+        return json.loads(stripped.decode("utf-8")), "jsonl"
+
+    # Content-Length header framing
+    headers: Dict[str, str] = {}
+    line = first
+    while line and line not in (b"\r\n", b"\n"):
+        if b":" in line:
+            k, v = line.decode("ascii", errors="replace").split(":", 1)
+            headers[k.strip().lower()] = v.strip()
+        line = stream.readline()
+    cl = int(headers.get("content-length", "0"))
+    if cl <= 0:
+        return None, "lsp"
+    body = stream.read(cl)
+    if not body:
+        return None, "lsp"
+    return json.loads(body.decode("utf-8")), "lsp"
+
+
+def _write_message(stream: BinaryIO, payload: Dict[str, Any], mode: str) -> None:
+    raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    if mode == "lsp":
+        header = f"Content-Length: {len(raw)}\r\n\r\n".encode("ascii")
+        stream.write(header + raw)
+    else:
+        stream.write(raw + b"\n")
+    stream.flush()
+
+
+def serve_stdio(
+    in_stream: Optional[BinaryIO] = None,
+    out_stream: Optional[BinaryIO] = None,
+) -> None:
+    """Run the MCP JSON-RPC stdio server loop until EOF."""
+    inp = in_stream if in_stream is not None else sys.stdin.buffer
+    out = out_stream if out_stream is not None else sys.stdout.buffer
+    while True:
+        msg, mode = _read_message(inp)
+        if msg is None:
+            break
+        resp = handle_rpc_request(msg)
+        if resp is not None:
+            _write_message(out, resp, mode)
+
+
+def main() -> int:
+    serve_stdio()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

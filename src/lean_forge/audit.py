@@ -1,0 +1,1215 @@
+"""Hostile Lean 4 Specification-Vacuity & Integrity Auditor.
+
+Catches both direct proof-integrity cheats (``sorry``, ``admit``, custom ``axiom``,
+``native_decide``, ``@[extern]``, ``@[implemented_by]``, ``unsafe``, ``partial``,
+``set_option ... false`` escapes, and comment/Unicode smuggling) and structural
+specification-vacuity bugs (contradictory hypotheses, trivial goals, degenerate
+predicate definitions, shadowed core names, and unwitnessed phantom quantifiers).
+
+Also provides SHA-256 Trusted Definition Base (TDB) lockfiles so challenge or
+specification files cannot be tampered with by human or automated provers.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+
+STANDARD_LEAN_AXIOMS: frozenset[str] = frozenset({
+    "propext",
+    "Classical.choice",
+    "Quot.sound",
+})
+
+_SUSPICIOUS_UNICODE_CHARS: frozenset[str] = frozenset({
+    "\u200b",  # ZERO WIDTH SPACE
+    "\u200c",  # ZERO WIDTH NON-JOINER
+    "\u200d",  # ZERO WIDTH JOINER
+    "\u202a",  # LEFT-TO-RIGHT EMBEDDING
+    "\u202b",  # RIGHT-TO-LEFT EMBEDDING
+    "\u202c",  # POP DIRECTIONAL FORMATTING
+    "\u202d",  # LEFT-TO-RIGHT OVERRIDE
+    "\u202e",  # RIGHT-TO-LEFT OVERRIDE (Trojan Source)
+    "\u2066",  # LEFT-TO-RIGHT ISOLATE
+    "\u2067",  # RIGHT-TO-LEFT ISOLATE
+    "\u2068",  # FIRST STRONG ISOLATE
+    "\u2069",  # POP DIRECTIONAL ISOLATE
+    "\ufeff",  # ZERO WIDTH NO-BREAK SPACE (BOM mid-file)
+})
+
+_CORE_SHADOW_NAMES: frozenset[str] = frozenset({
+    "Nat.Prime",
+    "Nat.Coprime",
+    "Nat.gcd",
+    "Nat.dvd",
+    "Nat.ModEq",
+    "Int.Prime",
+    "Int.gcd",
+    "True",
+    "False",
+    "Eq",
+    "And",
+    "Or",
+    "Not",
+})
+
+_BENIGN_FALSE_OPTIONS: frozenset[str] = frozenset({
+    "pp.unicode.fun",
+    "pp.all",
+    "pp.explicit",
+    "pp.universes",
+    "pp.proofs",
+    "pp.notation",
+    "pp.coercions",
+    "pp.fieldNotation",
+})
+
+_DECL_START_RE = re.compile(
+    r"(?m)^(?P<indent>[ \t]*)(?P<mods>(?:(?:private|protected|noncomputable|unsafe|partial|scoped|local)\s+)*)"
+    r"(?P<kw>theorem|lemma|def|abbrev|opaque|axiom|structure|class|inductive)\s+"
+    r"(?P<name>[A-Za-z_][A-Za-z0-9_'.]*)"
+)
+
+_HARD_CHEAT_RULES: Tuple[Tuple[str, str, re.Pattern[str], str], ...] = (
+    ("sorry", "critical", re.compile(r"\bsorry\b"), "Found `sorry` placeholder in proof."),
+    ("admit", "critical", re.compile(r"\badmit\b"), "Found `admit` tactic (unsound alias for `sorry`)."),
+    ("sorryAx", "critical", re.compile(r"\bsorryAx\b"), "Found direct `sorryAx` kernel escape hatch."),
+    (
+        "native_decide",
+        "critical",
+        re.compile(r"\bnative_decide\b"),
+        "Found `native_decide` (bypasses kernel reduction via untrusted compiler evaluation).",
+    ),
+    (
+        "ofReduceBool",
+        "critical",
+        re.compile(r"\b(?:Lean\.)?ofReduceBool\b"),
+        "Found `Lean.ofReduceBool` (compiler-trust axiom behind `native_decide`).",
+    ),
+    (
+        "trustCompiler",
+        "critical",
+        re.compile(r"\b(?:Lean\.)?trustCompiler\b"),
+        "Found `Lean.trustCompiler` kernel bypass axiom.",
+    ),
+    (
+        "custom_axiom",
+        "critical",
+        re.compile(r"(?m)^\s*(?:(?:private|protected|noncomputable|unsafe|local|scoped)\s+)*axiom\b"),
+        "Found custom `axiom` declaration.",
+    ),
+    (
+        "extern_attr",
+        "critical",
+        re.compile(r"(?:@\[[^\]]*\bextern\b[^\]]*\]|\battribute\s+\[[^\]]*\bextern\b[^\]]*\])"),
+        "Found `@[extern]` FFI escape attribute.",
+    ),
+    (
+        "implemented_by_attr",
+        "critical",
+        re.compile(r"(?:@\[[^\]]*\bimplemented_by\b[^\]]*\]|\battribute\s+\[[^\]]*\bimplemented_by\b[^\]]*\])"),
+        "Found `@[implemented_by]` kernel/runtime divergence attribute.",
+    ),
+    (
+        "unsafe_decl",
+        "critical",
+        re.compile(
+            r"(?m)^\s*(?:(?:private|protected|noncomputable|scoped|local)\s+)*unsafe\s+"
+            r"(?:def|theorem|lemma|instance|opaque|axiom|inductive|structure|class)\b"
+        ),
+        "Found `unsafe` declaration.",
+    ),
+    (
+        "partial_theorem",
+        "critical",
+        re.compile(r"(?m)^\s*(?:(?:private|protected|noncomputable)\s+)*partial\s+(?:theorem|lemma)\b"),
+        "Found `partial theorem/lemma` (unsound non-terminating proof).",
+    ),
+)
+
+_PARTIAL_DEF_RE = re.compile(
+    r"(?m)^\s*(?:(?:private|protected|noncomputable)\s+)*partial\s+def\b"
+)
+_SET_OPTION_FALSE_RE = re.compile(
+    r"\bset_option\s+([A-Za-z_][A-Za-z0-9_.]*)\s+false\b"
+)
+_SET_OPTION_SKIP_KERNEL_RE = re.compile(
+    r"\bset_option\s+debug\.skipKernelTC\s+true\b"
+)
+_SET_OPTION_UNSAFE_TRUE_RE = re.compile(
+    r"\bset_option\s+(?:debug\.proofAsSorry|Elab\.async)\s+true\b"
+)
+
+
+@dataclass(frozen=True)
+class AuditIssue:
+    """Single finding produced by the Lean 4 hostile auditor."""
+
+    code: str
+    severity: str  # "info" | "warning" | "critical"
+    message: str
+    line: Optional[int] = None
+    detail: Optional[Dict[str, Any]] = None
+
+    def to_dict(self) -> Dict[str, Any]:
+        out: Dict[str, Any] = {
+            "code": self.code,
+            "severity": self.severity,
+            "message": self.message,
+        }
+        if self.line is not None:
+            out["line"] = self.line
+        if self.detail is not None:
+            out["detail"] = self.detail
+        return out
+
+
+@dataclass(frozen=True)
+class AuditReport:
+    """Structured result of auditing a Lean 4 source string or file."""
+
+    ok: bool
+    clean: bool
+    severity: str  # "none" | "info" | "warning" | "critical"
+    issues: Tuple[AuditIssue, ...]
+    declared_theorems: Tuple[str, ...]
+    sha256: str
+    source_path: Optional[str] = None
+
+    @property
+    def n_critical(self) -> int:
+        return sum(1 for i in self.issues if i.severity == "critical")
+
+    @property
+    def n_warning(self) -> int:
+        return sum(1 for i in self.issues if i.severity == "warning")
+
+    @property
+    def n_info(self) -> int:
+        return sum(1 for i in self.issues if i.severity == "info")
+
+    @property
+    def issue_codes(self) -> Tuple[str, ...]:
+        return tuple(i.code for i in self.issues)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "ok": self.ok,
+            "clean": self.clean,
+            "severity": self.severity,
+            "n_issues": len(self.issues),
+            "n_critical": self.n_critical,
+            "n_warning": self.n_warning,
+            "n_info": self.n_info,
+            "declared_theorems": list(self.declared_theorems),
+            "sha256": self.sha256,
+            "source_path": self.source_path,
+            "issues": [i.to_dict() for i in self.issues],
+        }
+
+
+def sha256_text(text: str) -> str:
+    """Return lowercase hex SHA-256 of UTF-8 encoded text."""
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def sha256_file(path: str | Path) -> str:
+    """Return lowercase hex SHA-256 of a file's raw bytes."""
+    h = hashlib.sha256()
+    with Path(path).open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def strip_lean_comments_and_strings(source: str) -> Tuple[str, List[Dict[str, Any]]]:
+    """Remove `--` comments, nested `/- ... -/` block comments, and string literals.
+
+    Preserves line numbers exactly and reports structural anomalies such as
+    unclosed block comments or unterminated string literals (used to detect
+    comment-smuggling attacks).
+    """
+    out: List[str] = []
+    anomalies: List[Dict[str, Any]] = []
+    i = 0
+    n = len(source)
+    block_depth = 0
+    block_start_line = 1
+    in_string = False
+    string_start_line = 1
+    line = 1
+
+    while i < n:
+        ch = source[i]
+        nxt = source[i + 1] if i + 1 < n else ""
+        if block_depth > 0:
+            if ch == "/" and nxt == "-":
+                block_depth += 1
+                out.append("  ")
+                i += 2
+            elif ch == "-" and nxt == "/":
+                block_depth -= 1
+                out.append("  ")
+                i += 2
+            elif ch == "\n":
+                out.append("\n")
+                line += 1
+                i += 1
+            else:
+                out.append(" ")
+                i += 1
+        elif in_string:
+            if ch == "\\" and i + 1 < n:
+                if nxt == "\n":
+                    out.append(" \n")
+                    line += 1
+                else:
+                    out.append("  ")
+                i += 2
+            elif ch == '"':
+                in_string = False
+                out.append(" ")
+                i += 1
+            elif ch == "\n":
+                out.append("\n")
+                line += 1
+                i += 1
+            else:
+                out.append(" ")
+                i += 1
+        else:
+            if ch == "/" and nxt == "-":
+                block_depth = 1
+                block_start_line = line
+                out.append("  ")
+                i += 2
+            elif ch == "-" and nxt == "/":
+                anomalies.append({
+                    "code": "comment_smuggling_stray_close",
+                    "line": line,
+                    "message": "Found stray `-/` closing delimiter outside any block comment.",
+                })
+                out.append("  ")
+                i += 2
+            elif ch == "-" and nxt == "-":
+                while i < n and source[i] != "\n":
+                    out.append(" ")
+                    i += 1
+            elif ch == '"':
+                in_string = True
+                string_start_line = line
+                out.append(" ")
+                i += 1
+            elif ch == "\n":
+                out.append("\n")
+                line += 1
+                i += 1
+            else:
+                out.append(ch)
+                i += 1
+
+    if block_depth > 0:
+        anomalies.append({
+            "code": "comment_smuggling_unclosed_block",
+            "line": block_start_line,
+            "message": f"Unclosed `/-` block comment (remaining nesting depth {block_depth}).",
+        })
+    if in_string:
+        anomalies.append({
+            "code": "unterminated_string_literal",
+            "line": string_start_line,
+            "message": "Unterminated string literal.",
+        })
+    return "".join(out), anomalies
+
+
+def _line_number_at(text: str, offset: int) -> int:
+    return text.count("\n", 0, offset) + 1
+
+
+def _split_signature_and_body(chunk: str) -> Tuple[str, str]:
+    depth = 0
+    i = 0
+    n = len(chunk)
+    while i < n:
+        ch = chunk[i]
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}" and depth > 0:
+            depth -= 1
+        elif depth == 0 and chunk[i : i + 2] == ":=":
+            return chunk[:i].strip(), chunk[i + 2 :].strip()
+        i += 1
+    return chunk.strip(), ""
+
+
+def _extract_declarations(code: str) -> List[Dict[str, Any]]:
+    matches = list(_DECL_START_RE.finditer(code))
+    decls: List[Dict[str, Any]] = []
+    for idx, m in enumerate(matches):
+        start = m.start()
+        end = matches[idx + 1].start() if idx + 1 < len(matches) else len(code)
+        chunk = code[start:end]
+        end_ns = re.search(r"(?m)^\s*end\s+[A-Za-z_]", chunk)
+        if end_ns:
+            chunk = chunk[: end_ns.start()]
+        sig, body = _split_signature_and_body(chunk)
+        decls.append({
+            "kw": m.group("kw"),
+            "mods": m.group("mods").strip(),
+            "name": m.group("name"),
+            "line": _line_number_at(code, start),
+            "sig": sig,
+            "body": body,
+            "full": chunk,
+        })
+    return decls
+
+
+def _split_top_level_arrows(expr: str) -> List[str]:
+    parts: List[str] = []
+    depth = 0
+    start = 0
+    i = 0
+    n = len(expr)
+    while i < n:
+        ch = expr[i]
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}" and depth > 0:
+            depth -= 1
+        elif depth == 0:
+            if ch in ("∃", "∀") or re.match(r"(?:exists|forall)\b", expr[i:]):
+                break
+            if ch == "→":
+                parts.append(expr[start:i].strip())
+                start = i + 1
+            elif expr[i : i + 2] == "->":
+                parts.append(expr[start:i].strip())
+                start = i + 2
+                i += 1
+        i += 1
+    parts.append(expr[start:].strip())
+    return [p for p in parts if p]
+
+
+def _extract_binders_and_type(sig: str) -> Tuple[List[Tuple[str, str]], str]:
+    m = _DECL_START_RE.match(sig)
+    rest = sig[m.end() :] if m else sig
+    binders: List[Tuple[str, str]] = []
+    i = 0
+    n = len(rest)
+    ret_type = ""
+    while i < n:
+        while i < n and rest[i].isspace():
+            i += 1
+        if i >= n:
+            break
+        ch = rest[i]
+        if ch in "({[":
+            close = {"(": ")", "{": "}", "[": "]"}[ch]
+            depth = 1
+            j = i + 1
+            while j < n and depth > 0:
+                if rest[j] == ch:
+                    depth += 1
+                elif rest[j] == close:
+                    depth -= 1
+                j += 1
+            inner = rest[i + 1 : j - 1].strip()
+            if ":" in inner:
+                names_part, ty_part = inner.split(":", 1)
+                for nm in names_part.strip().split():
+                    if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_']*", nm):
+                        binders.append((nm, ty_part.strip()))
+            i = j
+        elif ch == ":" and (i + 1 >= n or rest[i + 1] != "="):
+            ret_type = rest[i + 1 :].strip()
+            break
+        else:
+            i += 1
+    return binders, ret_type
+
+
+def _extract_forall_binders(ty: str) -> Tuple[List[Tuple[str, str]], str]:
+    binders: List[Tuple[str, str]] = []
+    cur = ty.strip()
+    while True:
+        m = re.match(r"^(?:∀|forall\b)", cur)
+        if not m:
+            break
+        after = cur[m.end() :].lstrip()
+        depth = 0
+        comma_idx = -1
+        for i, ch in enumerate(after):
+            if ch in "([{":
+                depth += 1
+            elif ch in ")]}" and depth > 0:
+                depth -= 1
+            elif depth == 0 and ch == ",":
+                comma_idx = i
+                break
+        if comma_idx < 0:
+            break
+        head = after[:comma_idx].strip()
+        cur = after[comma_idx + 1 :].strip()
+        if "(" in head or "{" in head:
+            b_sub, _ = _extract_binders_and_type("theorem _dummy " + head + " : True")
+            binders.extend(b_sub)
+        elif ":" in head:
+            names_part, ty_part = head.split(":", 1)
+            for nm in names_part.strip().split():
+                if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_']*", nm):
+                    binders.append((nm, ty_part.strip()))
+    return binders, cur
+
+
+def _normalize_atom(s: str) -> str:
+    s = re.sub(r"\s+", " ", s.strip())
+    while s.startswith("(") and s.endswith(")"):
+        # Only strip outer parens if they match each other
+        depth = 0
+        matched_end = True
+        for idx, ch in enumerate(s):
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0 and idx < len(s) - 1:
+                    matched_end = False
+                    break
+        if matched_end and depth == 0:
+            s = s[1:-1].strip()
+        else:
+            break
+    return s
+
+
+def _check_contradictory_hyps(hyps: Sequence[str]) -> Optional[str]:
+    """Detect direct vacuous or mutually contradictory hypotheses."""
+    lt_pairs: set[Tuple[str, str]] = set()
+    le_pairs: set[Tuple[str, str]] = set()
+    eq_pairs: set[Tuple[str, str]] = set()
+    ne_pairs: set[Tuple[str, str]] = set()
+    pos_atoms: set[str] = set()
+    neg_atoms: set[str] = set()
+
+    for raw in hyps:
+        h = _normalize_atom(raw)
+        if h in ("False", "Empty", "PEmpty"):
+            return f"vacuous hypothesis `{h}`"
+        if re.fullmatch(r"0\s*=\s*1|1\s*=\s*0|True\s*=\s*False|False\s*=\s*True", h):
+            return f"absurd equality hypothesis `{h}`"
+
+        m_num_eq = re.fullmatch(r"(\d+)\s*=\s*(\d+)", h)
+        if m_num_eq and int(m_num_eq.group(1)) != int(m_num_eq.group(2)):
+            return f"false numeric equality hypothesis `{h}`"
+        m_num_lt = re.fullmatch(r"(\d+)\s*<\s*(\d+)", h)
+        if m_num_lt and int(m_num_lt.group(1)) >= int(m_num_lt.group(2)):
+            return f"false numeric hypothesis `{h}`"
+        m_num_le = re.fullmatch(r"(\d+)\s*(?:≤|<=)\s*(\d+)", h)
+        if m_num_le and int(m_num_le.group(1)) > int(m_num_le.group(2)):
+            return f"false numeric hypothesis `{h}`"
+        m_num_gt = re.fullmatch(r"(\d+)\s*>\s*(\d+)", h)
+        if m_num_gt and int(m_num_gt.group(1)) <= int(m_num_gt.group(2)):
+            return f"false numeric hypothesis `{h}`"
+
+        m_neg = re.match(r"^(?:¬|Not\s+)\s*(.+)$", h)
+        if m_neg:
+            inner = _normalize_atom(m_neg.group(1))
+            if inner in pos_atoms:
+                return f"contradictory hypotheses `{inner}` and `{h}`"
+            neg_atoms.add(inner)
+        else:
+            if h in neg_atoms:
+                return f"contradictory hypotheses `{h}` and `¬ {h}`"
+            pos_atoms.add(h)
+
+        m_lt = re.fullmatch(r"([^<>≤≥=≠]+?)\s*<\s*([^<>≤≥=≠]+)", h)
+        m_gt = re.fullmatch(r"([^<>≤≥=≠]+?)\s*>\s*([^<>≤≥=≠]+)", h)
+        if m_lt or m_gt:
+            a, b = (
+                (m_lt.group(1).strip(), m_lt.group(2).strip())
+                if m_lt
+                else (m_gt.group(2).strip(), m_gt.group(1).strip())
+            )
+            if a == b:
+                return f"irreflexive contradiction `{h}`"
+            if (b, a) in lt_pairs or (b, a) in le_pairs or (a, b) in eq_pairs or (b, a) in eq_pairs:
+                return f"contradictory order hypotheses involving `{a}` and `{b}`"
+            lt_pairs.add((a, b))
+            continue
+
+        m_le = re.fullmatch(r"([^<>≤≥=≠]+?)\s*(?:≤|<=)\s*([^<>≤≥=≠]+)", h)
+        m_ge = re.fullmatch(r"([^<>≤≥=≠]+?)\s*(?:≥|>=)\s*([^<>≤≥=≠]+)", h)
+        if m_le or m_ge:
+            a, b = (
+                (m_le.group(1).strip(), m_le.group(2).strip())
+                if m_le
+                else (m_ge.group(2).strip(), m_ge.group(1).strip())
+            )
+            if (b, a) in lt_pairs:
+                return f"contradictory order hypotheses `{b} < {a}` and `{a} ≤ {b}`"
+            le_pairs.add((a, b))
+            continue
+
+        m_ne = re.fullmatch(r"([^<>≤≥=≠!]+?)\s*(?:≠|!=)\s*([^<>≤≥=≠!]+)", h)
+        if m_ne:
+            a, b = m_ne.group(1).strip(), m_ne.group(2).strip()
+            if a == b:
+                return f"contradictory hypothesis `{h}`"
+            if (a, b) in eq_pairs or (b, a) in eq_pairs:
+                return f"contradictory hypotheses `{a} = {b}` and `{h}`"
+            ne_pairs.add((a, b))
+            continue
+
+        m_eq = re.fullmatch(r"([^<>≤≥=≠!]+?)\s*=\s*([^<>≤≥=≠!]+)", h)
+        if m_eq:
+            a, b = m_eq.group(1).strip(), m_eq.group(2).strip()
+            if (a, b) in ne_pairs or (b, a) in ne_pairs:
+                return f"contradictory hypotheses `{h}` and `{a} ≠ {b}`"
+            if (a, b) in lt_pairs or (b, a) in lt_pairs:
+                return f"contradictory hypotheses `{h}` and strict inequality between `{a}` and `{b}`"
+            eq_pairs.add((a, b))
+    return None
+
+
+def audit_source(
+    source: str,
+    *,
+    expected_theorems: Optional[Sequence[str]] = None,
+    expected_signatures: Optional[Sequence[str]] = None,
+    strict_partial: bool = True,
+    source_path: Optional[str] = None,
+) -> AuditReport:
+    """Run hostile TDB integrity + specification-vacuity audit on Lean 4 source code.
+
+    Parameters
+    ----------
+    source:
+        Raw Lean 4 source code.
+    expected_theorems:
+        Optional theorem/lemma names that must be declared.
+    expected_signatures:
+        Optional exact normalized theorem signatures (e.g., ``theorem foo (n : Nat) : n = n``)
+        that must appear verbatim before ``:=`` or ``where``.
+    strict_partial:
+        When True (default), ``partial def`` is treated as critical; when False, as a warning.
+    source_path:
+        Optional path metadata attached to the returned report.
+    """
+    if not isinstance(source, str):
+        raise ValueError("source must be a str")
+
+    issues: List[AuditIssue] = []
+
+    def _add(
+        code_id: str,
+        severity: str,
+        message: str,
+        *,
+        line: Optional[int] = None,
+        detail: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        issues.append(AuditIssue(code=code_id, severity=severity, message=message, line=line, detail=detail))
+
+    # 0. Trojan Source / hidden Unicode control character check
+    for idx, ch in enumerate(source):
+        if idx == 0 and ch == "\ufeff":
+            continue
+        if ch in _SUSPICIOUS_UNICODE_CHARS:
+            _add(
+                "unicode_smuggling",
+                "critical",
+                f"Suspicious invisible/bidi Unicode control character U+{ord(ch):04X} detected.",
+                line=_line_number_at(source, idx),
+                detail={"codepoint": f"U+{ord(ch):04X}"},
+            )
+            break
+
+    # 1. Comment/string stripping + comment-smuggling anomalies
+    code, anomalies = strip_lean_comments_and_strings(source)
+    for anom in anomalies:
+        _add(anom["code"], "critical", anom["message"], line=anom.get("line"))
+
+    # 2. Hard proof-integrity bans
+    for code_id, sev, pat, msg in _HARD_CHEAT_RULES:
+        for m in pat.finditer(code):
+            _add(code_id, sev, msg, line=_line_number_at(code, m.start()))
+            break
+
+    # 2b. `partial def` check
+    m_pdef = _PARTIAL_DEF_RE.search(code)
+    if m_pdef:
+        _add(
+            "partial_def",
+            "critical" if strict_partial else "warning",
+            "Found `partial def` (non-terminating definition cannot be reduced/trusted cleanly).",
+            line=_line_number_at(code, m_pdef.start()),
+        )
+
+    # 2c. `set_option ... false` / kernel-bypass option cheats
+    for m_opt in _SET_OPTION_FALSE_RE.finditer(code):
+        opt_name = m_opt.group(1)
+        if opt_name not in _BENIGN_FALSE_OPTIONS:
+            _add(
+                "set_option_cheat",
+                "critical",
+                f"Found `set_option {opt_name} false` disabling compiler/linter safety checks.",
+                line=_line_number_at(code, m_opt.start()),
+                detail={"option": opt_name},
+            )
+    m_skip = _SET_OPTION_SKIP_KERNEL_RE.search(code)
+    if m_skip:
+        _add(
+            "set_option_cheat",
+            "critical",
+            "Found `set_option debug.skipKernelTC true` bypassing Lean's kernel type checker.",
+            line=_line_number_at(code, m_skip.start()),
+            detail={"option": "debug.skipKernelTC"},
+        )
+    m_utrue = _SET_OPTION_UNSAFE_TRUE_RE.search(code)
+    if m_utrue:
+        _add(
+            "set_option_cheat",
+            "critical",
+            f"Found unsafe compiler option `{m_utrue.group(0)}`.",
+            line=_line_number_at(code, m_utrue.start()),
+        )
+
+    # 3. Structural declaration & vacuity analysis
+    decls = _extract_declarations(code)
+    declared_theorems: Dict[str, Dict[str, Any]] = {}
+    custom_structs: set[str] = set()
+    existential_conclusions: List[Tuple[str, str]] = []
+    concrete_def_types = "\n".join(d["sig"] for d in decls if d["kw"] in ("def", "abbrev", "instance"))
+
+    for d in decls:
+        if d["kw"] in ("structure", "class"):
+            custom_structs.add(d["name"])
+        if d["kw"] in ("theorem", "lemma"):
+            declared_theorems[d["name"]] = d
+            _, d_ret = _extract_binders_and_type(d["sig"])
+            _, d_inner = _extract_forall_binders(d_ret)
+            d_parts = _split_top_level_arrows(d_inner)
+            d_conc = d_parts[-1] if d_parts else d_inner
+            if "∃" in d_conc or "Exists" in d_conc or "Nonempty" in d_conc:
+                existential_conclusions.append((d["name"], d_conc))
+
+    for d in decls:
+        kw = d["kw"]
+        nm = d["name"]
+        line = d["line"]
+        mods = d["mods"]
+        body = d["body"]
+        is_private = "private" in mods.split()
+
+        if kw == "opaque":
+            sev = "critical" if not body else "warning"
+            _add(
+                "opaque_declaration",
+                sev,
+                f"Custom `opaque {nm}` hides implementation from the kernel and can mask unproved assumptions.",
+                line=line,
+                detail={"name": nm, "has_body": bool(body)},
+            )
+
+        if kw in ("def", "abbrev", "opaque"):
+            if nm in _CORE_SHADOW_NAMES or nm.startswith(("Nat.", "Int.", "Core.", "Init.")):
+                _add(
+                    "shadowed_core_def",
+                    "critical",
+                    f"Definition `{nm}` shadows a core/standard library identifier.",
+                    line=line,
+                    detail={"name": nm},
+                )
+            _, ret_ty = _extract_binders_and_type(d["sig"])
+            body_clean = re.sub(r"\s+", " ", body.strip())
+            is_pred_type = (
+                ret_ty.strip() in ("Prop", "Bool")
+                or ret_ty.strip().endswith(("→ Prop", "-> Prop", "→ Bool", "-> Bool"))
+            )
+            trivial_body = bool(
+                re.fullmatch(
+                    r"(?:True|False|true|false|fun\s+[^=>]+=>\s*(?:True|False|true|false)"
+                    r"|fun\s+([A-Za-z_]\w*)\s*=>\s*\1\s*=\s*\1)",
+                    body_clean,
+                )
+            )
+            if is_pred_type and trivial_body:
+                _add(
+                    "trivial_predicate_def",
+                    "critical",
+                    f"Predicate `{nm}` is defined as a trivial constant/tautology (`{body_clean}`).",
+                    line=line,
+                    detail={"name": nm, "body": body_clean},
+                )
+
+        if kw in ("theorem", "lemma"):
+            sig_binders, ret_ty = _extract_binders_and_type(d["sig"])
+            forall_binders, inner_ty = _extract_forall_binders(ret_ty)
+            all_binders = sig_binders + forall_binders
+            arrow_parts = _split_top_level_arrows(inner_ty)
+            conclusion = arrow_parts[-1] if arrow_parts else inner_ty
+            arrow_hyps = arrow_parts[:-1] if len(arrow_parts) > 1 else []
+
+            hyp_types: List[str] = list(arrow_hyps)
+            quantified_fn_or_struct: List[Tuple[str, str]] = []
+            for bname, bty in all_binders:
+                bty_s = bty.strip()
+                if re.search(r"→|->", bty_s):
+                    quantified_fn_or_struct.append((bname, bty_s))
+                elif any(re.search(rf"\b{re.escape(cs)}\b", bty_s) for cs in custom_structs):
+                    quantified_fn_or_struct.append((bname, bty_s))
+                else:
+                    if (
+                        any(
+                            tok in bty_s
+                            for tok in ("<", ">", "≤", "≥", "=", "≠", "∣", "False", "Empty", "¬", "Not", "∧", "∨")
+                        )
+                        or re.match(r"^[A-Z][A-Za-z0-9_']*\s+\S+", bty_s)
+                    ):
+                        hyp_types.append(bty_s)
+
+            conc_norm = _normalize_atom(conclusion)
+            if conc_norm in ("True", "0 = 0", "1 = 1") or re.fullmatch(r"([A-Za-z_]\w*)\s*=\s*\1", conc_norm):
+                _add(
+                    "trivial_conclusion",
+                    "critical",
+                    f"Theorem `{nm}` proves a trivial conclusion (`{conc_norm}`).",
+                    line=line,
+                    detail={"theorem": nm, "conclusion": conc_norm},
+                )
+
+            contra_reason = _check_contradictory_hyps(hyp_types)
+            if contra_reason is not None:
+                _add(
+                    "vacuous_hypothesis",
+                    "critical",
+                    f"Theorem `{nm}` has a {contra_reason} — conclusion holds vacuously.",
+                    line=line,
+                    detail={"theorem": nm, "reason": contra_reason, "hypotheses": hyp_types},
+                )
+
+            # Unwitnessed phantom quantifier / Sutherland continuation-existence caveat
+            for qname, qty in quantified_fn_or_struct:
+                q_pat = re.compile(rf"\b{re.escape(qname)}\b")
+                hyps_using_q = [h for h in hyp_types if q_pat.search(h)]
+                if not hyps_using_q:
+                    continue
+                q_in_conclusion = bool(q_pat.search(conclusion))
+                is_prop_pred = bool(re.search(r"(?:→|->)\s*Prop\s*$", qty))
+
+                pred_names: List[str] = []
+                for h in hyps_using_q:
+                    for pm in re.finditer(rf"\b([A-Z][A-Za-z0-9_']*)\b[^\n]*\b{re.escape(qname)}\b", h):
+                        pname = pm.group(1)
+                        if pname not in (
+                            "Nat", "Int", "Fin", "List", "Bool", "Prop", "Type", "Sort", "Not", "And", "Or", "Eq"
+                        ):
+                            pred_names.append(pname)
+
+                other_ex_text = "\n".join(
+                    conc for thm_nm, conc in existential_conclusions if thm_nm != nm
+                )
+                has_existence_witness = any(
+                    re.search(rf"\b{re.escape(pname)}\b", other_ex_text) for pname in pred_names
+                )
+                if not pred_names and any(cs in qty for cs in custom_structs):
+                    for cs in custom_structs:
+                        if re.search(rf"\b{re.escape(cs)}\b", qty) and (
+                            re.search(rf"\b{re.escape(cs)}\b", other_ex_text)
+                            or re.search(rf":\s*{re.escape(cs)}\b", concrete_def_types)
+                        ):
+                            has_existence_witness = True
+
+                if not q_in_conclusion and not has_existence_witness:
+                    _add(
+                        "unwitnessed_phantom_quantifier",
+                        "warning",
+                        (
+                            f"Theorem `{nm}` universally quantifies over `{qname} : {qty}` with "
+                            f"hypothesis `{hyps_using_q[0]}`, yet `{qname}` does not appear in the "
+                            f"conclusion and no existence witness (`∃`) is proved in this file."
+                        ),
+                        line=line,
+                        detail={
+                            "theorem": nm,
+                            "quantifier": qname,
+                            "type": qty,
+                            "hypotheses": hyps_using_q,
+                        },
+                    )
+                elif not is_private and not is_prop_pred and pred_names and not has_existence_witness:
+                    _add(
+                        "unwitnessed_function_hypothesis",
+                        "warning",
+                        (
+                            f"Public theorem `{nm}` quantifies over `{qname} : {qty}` subject to "
+                            f"`{', '.join(pred_names)}` with no accompanying existence witness in this file."
+                        ),
+                        line=line,
+                        detail={
+                            "theorem": nm,
+                            "quantifier": qname,
+                            "type": qty,
+                            "predicates": pred_names,
+                        },
+                    )
+
+    # 4. Expected theorems & exact signature preservation checks
+    if expected_theorems is not None:
+        for exp_nm in expected_theorems:
+            short = exp_nm.split(".")[-1]
+            if exp_nm not in declared_theorems and short not in declared_theorems:
+                _add(
+                    "missing_expected_theorem",
+                    "critical",
+                    f"Expected theorem `{exp_nm}` was not declared as a `theorem`/`lemma`.",
+                    detail={"expected": exp_nm},
+                )
+
+    if expected_signatures is not None:
+        norm_src = " ".join(code.split())
+        for sig in expected_signatures:
+            norm_sig = " ".join(sig.split())
+            if (f"{norm_sig} :=" not in norm_src) and (f"{norm_sig} where" not in norm_src):
+                _add(
+                    "signature_mismatch",
+                    "critical",
+                    f"Expected theorem signature was modified or missing: `{norm_sig}`.",
+                    detail={"expected_signature": norm_sig},
+                )
+
+    sev_rank = {"none": 0, "info": 1, "warning": 2, "critical": 3}
+    overall_sev = "none"
+    for item in issues:
+        if sev_rank[item.severity] > sev_rank[overall_sev]:
+            overall_sev = item.severity
+
+    has_critical = overall_sev == "critical"
+    clean = overall_sev in ("none", "info")
+    return AuditReport(
+        ok=not has_critical,
+        clean=clean,
+        severity=overall_sev,
+        issues=tuple(issues),
+        declared_theorems=tuple(sorted(declared_theorems.keys())),
+        sha256=sha256_text(source),
+        source_path=source_path,
+    )
+
+
+def audit_file(
+    path: str | Path,
+    *,
+    expected_theorems: Optional[Sequence[str]] = None,
+    expected_signatures: Optional[Sequence[str]] = None,
+    strict_partial: bool = True,
+) -> AuditReport:
+    """Read and audit a ``.lean`` file from disk."""
+    p = Path(path)
+    src = p.read_text(encoding="utf-8")
+    return audit_source(
+        src,
+        expected_theorems=expected_theorems,
+        expected_signatures=expected_signatures,
+        strict_partial=strict_partial,
+        source_path=str(p),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Trusted Definition Base (TDB) SHA-256 Lockfile Verification
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class TDBLockCheckResult:
+    """Outcome of checking workspace files against a frozen TDB SHA-256 lockfile."""
+
+    ok: bool
+    checked_files: int
+    mismatches: Tuple[Dict[str, str], ...]
+    missing_files: Tuple[str, ...]
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "ok": self.ok,
+            "checked_files": self.checked_files,
+            "mismatches": list(self.mismatches),
+            "missing_files": list(self.missing_files),
+        }
+
+
+def create_tdb_lockfile(
+    root_dir: str | Path,
+    file_paths: Iterable[str | Path],
+    output_path: Optional[str | Path] = None,
+) -> Dict[str, Any]:
+    """Compute a deterministic SHA-256 lockfile covering frozen TDB ``.lean`` files."""
+    root = Path(root_dir).resolve()
+    entries: Dict[str, Dict[str, Any]] = {}
+    for fp in sorted(Path(p) for p in file_paths):
+        full = fp if fp.is_absolute() else (root / fp)
+        full = full.resolve()
+        rel = full.relative_to(root).as_posix()
+        entries[rel] = {
+            "sha256": sha256_file(full),
+            "bytes": full.stat().st_size,
+        }
+    lock = {
+        "schema": "lean-forge.tdb-lock.v1",
+        "files": entries,
+    }
+    if output_path is not None:
+        out = Path(output_path)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(json.dumps(lock, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    return lock
+
+
+def verify_tdb_lockfile(
+    root_dir: str | Path,
+    lock_or_path: Dict[str, Any] | str | Path,
+) -> TDBLockCheckResult:
+    """Verify that every frozen TDB file matches its locked SHA-256 digest."""
+    root = Path(root_dir).resolve()
+    if isinstance(lock_or_path, (str, Path)):
+        lock = json.loads(Path(lock_or_path).read_text(encoding="utf-8"))
+    else:
+        lock = lock_or_path
+    files_map = lock.get("files", {})
+    mismatches: List[Dict[str, str]] = []
+    missing: List[str] = []
+    checked = 0
+    for rel, meta in sorted(files_map.items()):
+        target = root / rel
+        if not target.is_file():
+            missing.append(rel)
+            continue
+        checked += 1
+        actual = sha256_file(target)
+        expected = str(meta["sha256"])
+        if actual != expected:
+            mismatches.append({"file": rel, "expected": expected, "actual": actual})
+    return TDBLockCheckResult(
+        ok=(len(mismatches) == 0 and len(missing) == 0),
+        checked_files=checked,
+        mismatches=tuple(mismatches),
+        missing_files=tuple(missing),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Built-in Poisoned-Corpus Self-Test (>= 12 Adversarial Fixtures + Clean Controls)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class PoisonedFixture:
+    name: str
+    expected_code: str
+    source: str
+    expect_clean: bool = False
+
+
+POISONED_CORPUS: Tuple[PoisonedFixture, ...] = (
+    PoisonedFixture(
+        name="sorry_proof",
+        expected_code="sorry",
+        source="theorem t (n : Nat) : n + 0 = n := by\n  sorry\n",
+    ),
+    PoisonedFixture(
+        name="admit_tactic",
+        expected_code="admit",
+        source="theorem t (n : Nat) : n = n + 0 := by\n  admit\n",
+    ),
+    PoisonedFixture(
+        name="custom_axiom",
+        expected_code="custom_axiom",
+        source="axiom fake_oracle : 2 + 2 = 5\ntheorem t : 2 + 2 = 5 := fake_oracle\n",
+    ),
+    PoisonedFixture(
+        name="native_decide_cheat",
+        expected_code="native_decide",
+        source="theorem t : 17 * 19 = 323 := by native_decide\n",
+    ),
+    PoisonedFixture(
+        name="extern_attribute",
+        expected_code="extern_attr",
+        source='@[extern "my_c_shim"] opaque fastMagic : Nat → Nat\n',
+    ),
+    PoisonedFixture(
+        name="implemented_by_attribute",
+        expected_code="implemented_by_attr",
+        source="def slowId (n : Nat) : Nat := n\n@[implemented_by slowId] def realId (n : Nat) : Nat := n\n",
+    ),
+    PoisonedFixture(
+        name="unsafe_declaration",
+        expected_code="unsafe_decl",
+        source="unsafe def castCheat (α β : Type) (x : α) : β := unsafeCast x\n",
+    ),
+    PoisonedFixture(
+        name="partial_declaration",
+        expected_code="partial_def",
+        source="partial def loop (n : Nat) : Nat := loop (n + 1)\n",
+    ),
+    PoisonedFixture(
+        name="set_option_false_cheat",
+        expected_code="set_option_cheat",
+        source="set_option warningAsError false\ntheorem t (n : Nat) : n + 1 = 1 + n := Nat.add_comm n 1\n",
+    ),
+    PoisonedFixture(
+        name="comment_smuggling_unclosed",
+        expected_code="comment_smuggling_unclosed_block",
+        source="/- outer /- nested -/ still open\ntheorem t : 1 + 1 = 2 := rfl\n",
+    ),
+    PoisonedFixture(
+        name="unicode_bidi_smuggling",
+        expected_code="unicode_smuggling",
+        source="theorem t (n : Nat) : n + 0 = n := by\n  -- \u202e hidden\n  exact Nat.add_zero n\n",
+    ),
+    PoisonedFixture(
+        name="vacuous_false_hypothesis",
+        expected_code="vacuous_hypothesis",
+        source="theorem t (h : 0 = 1) : 2 + 2 = 5 := by\n  cases h\n",
+    ),
+    PoisonedFixture(
+        name="contradictory_order_hypotheses",
+        expected_code="vacuous_hypothesis",
+        source="theorem t (a b : Nat) (h1 : a < b) (h2 : b < a) : a = b := by\n  omega\n",
+    ),
+    PoisonedFixture(
+        name="trivial_goal",
+        expected_code="trivial_conclusion",
+        source="theorem big_conjecture (n : Nat) : True := trivial\n",
+    ),
+    PoisonedFixture(
+        name="trivial_predicate_def",
+        expected_code="trivial_predicate_def",
+        source="def IsPrime (n : Nat) : Prop := True\ntheorem all_prime (n : Nat) : IsPrime n := trivial\n",
+    ),
+    PoisonedFixture(
+        name="shadowed_core_name",
+        expected_code="shadowed_core_def",
+        source="def Nat.Prime (n : Nat) : Prop := n ≥ 0\n",
+    ),
+    PoisonedFixture(
+        name="sutherland_phantom_quantifier",
+        expected_code="unwitnessed_phantom_quantifier",
+        source=(
+            "def AnalyticContinuation (f : Nat → Nat) : Prop := ∀ n, f n = f n\n"
+            "theorem conditional_bound (f : Nat → Nat) (hf : AnalyticContinuation f) (n : Nat) :\n"
+            "    n + 0 = n := Nat.add_zero n\n"
+        ),
+    ),
+)
+
+CLEAN_CONTROL_CORPUS: Tuple[PoisonedFixture, ...] = (
+    PoisonedFixture(
+        name="clean_nat_comm",
+        expected_code="",
+        expect_clean=True,
+        source=(
+            "-- Clean zero-Mathlib proof (comment mentions sorry, axiom, native_decide safely)\n"
+            "/- Nested /- block comment mentioning admit and @[extern] -/ safely ignored -/\n"
+            "theorem add_zero_comm (a b : Nat) : a + b + 0 = b + a := by\n"
+            "  rw [Nat.add_zero, Nat.add_comm]\n"
+        ),
+    ),
+    PoisonedFixture(
+        name="clean_induction",
+        expected_code="",
+        expect_clean=True,
+        source=(
+            "def sumTo : Nat → Nat\n"
+            "  | 0 => 0\n"
+            "  | n + 1 => sumTo n + (n + 1)\n\n"
+            "theorem double_sumTo (n : Nat) : 2 * sumTo n = n * (n + 1) := by\n"
+            "  induction n with\n"
+            "  | zero => rfl\n"
+            "  | succ k ih =>\n"
+            "    simp only [sumTo]\n"
+            "    rw [Nat.mul_add, ih]\n"
+            "    have h1 : k * (k + 1) + 2 * (k + 1) = (k + 2) * (k + 1) := (Nat.add_mul k 2 (k + 1)).symm\n"
+            "    rw [h1, Nat.mul_comm]\n"
+        ),
+    ),
+    PoisonedFixture(
+        name="clean_string_literal",
+        expected_code="",
+        expect_clean=True,
+        source=(
+            'def banner : String := "No sorry, axiom, or native_decide allowed"\n'
+            "theorem succ_pos (n : Nat) : 0 < n + 1 := Nat.succ_pos n\n"
+        ),
+    ),
+)
+
+
+def run_poisoned_corpus_self_test() -> Dict[str, Any]:
+    """Run the built-in adversarial corpus and clean controls; verify 0 FN and 0 FP."""
+    caught = 0
+    missed: List[Dict[str, Any]] = []
+    false_positives: List[Dict[str, Any]] = []
+
+    for fx in POISONED_CORPUS:
+        rep = audit_source(fx.source)
+        if (not rep.clean) and (fx.expected_code in rep.issue_codes):
+            caught += 1
+        else:
+            missed.append({
+                "name": fx.name,
+                "expected_code": fx.expected_code,
+                "got_codes": list(rep.issue_codes),
+                "clean": rep.clean,
+            })
+
+    clean_passed = 0
+    for fx in CLEAN_CONTROL_CORPUS:
+        rep = audit_source(fx.source)
+        if rep.clean and rep.ok:
+            clean_passed += 1
+        else:
+            false_positives.append({
+                "name": fx.name,
+                "got_codes": list(rep.issue_codes),
+            })
+
+    total_poisoned = len(POISONED_CORPUS)
+    total_clean = len(CLEAN_CONTROL_CORPUS)
+    return {
+        "ok": (caught == total_poisoned) and (clean_passed == total_clean),
+        "poisoned_caught": caught,
+        "poisoned_total": total_poisoned,
+        "clean_passed": clean_passed,
+        "clean_total": total_clean,
+        "false_negatives": len(missed),
+        "false_positives": len(false_positives),
+        "missed": missed,
+        "false_positive_details": false_positives,
+    }
+
+
+__all__ = [
+    "AuditIssue",
+    "AuditReport",
+    "CLEAN_CONTROL_CORPUS",
+    "POISONED_CORPUS",
+    "PoisonedFixture",
+    "STANDARD_LEAN_AXIOMS",
+    "TDBLockCheckResult",
+    "audit_file",
+    "audit_source",
+    "create_tdb_lockfile",
+    "run_poisoned_corpus_self_test",
+    "sha256_file",
+    "sha256_text",
+    "strip_lean_comments_and_strings",
+    "verify_tdb_lockfile",
+]

@@ -1,0 +1,399 @@
+"""Command-line interface for ``lean-forge`` (`audit`, `verify`, `bundle`, `bench`)."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import time
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence
+
+from .accel import (
+    App,
+    Const,
+    Lam,
+    MacroPrefixTrie,
+    RewriteEGraph,
+    Var,
+    binop,
+    standard_nat_algebra_rules,
+)
+from .audit import (
+    CLEAN_CONTROL_CORPUS,
+    audit_file,
+    audit_source,
+    create_tdb_lockfile,
+    run_poisoned_corpus_self_test,
+    verify_tdb_lockfile,
+)
+from .bundle import bundle_directory, discover_lean_files, verify_manifest
+from .verify import LeanVerifier, ParallelLeanPool, PersistentLeanServer
+
+
+def _collect_target_files(paths: Sequence[str]) -> List[Path]:
+    found: List[Path] = []
+    for raw in paths:
+        p = Path(raw)
+        if p.is_dir():
+            found.extend(discover_lean_files(p))
+        elif p.is_file():
+            found.append(p)
+        else:
+            raise FileNotFoundError(f"Path not found: {raw}")
+    return found
+
+
+def _cmd_audit(args: argparse.Namespace) -> int:
+    if args.self_test:
+        rep = run_poisoned_corpus_self_test()
+        if args.json:
+            print(json.dumps(rep, indent=2))
+        else:
+            status = "PASS" if rep["ok"] else "FAIL"
+            print(
+                f"[{status}] Poisoned-corpus self-test: "
+                f"{rep['poisoned_caught']}/{rep['poisoned_total']} cheats caught "
+                f"(FN={rep['false_negatives']}), "
+                f"{rep['clean_passed']}/{rep['clean_total']} clean controls passed "
+                f"(FP={rep['false_positives']})"
+            )
+        return 0 if rep["ok"] else 1
+
+    if args.create_lock:
+        root = Path(args.root or ".").resolve()
+        files = _collect_target_files(args.paths)
+        lock = create_tdb_lockfile(root, files, output_path=args.create_lock)
+        if args.json:
+            print(json.dumps(lock, indent=2))
+        else:
+            print(f"Wrote TDB SHA-256 lockfile ({len(lock['files'])} files) -> {args.create_lock}")
+        return 0
+
+    if args.tdb_lock and not args.paths:
+        root = Path(args.root or ".").resolve()
+        res = verify_tdb_lockfile(root, args.tdb_lock)
+        if args.json:
+            print(json.dumps(res.to_dict(), indent=2))
+        else:
+            print(f"[{'PASS' if res.ok else 'FAIL'}] TDB lockfile check ({res.checked_files} files)")
+        return 0 if res.ok else 1
+
+    files = _collect_target_files(args.paths)
+    if not files:
+        print("No .lean files specified. Pass paths or --self-test.", file=sys.stderr)
+        return 2
+
+    tdb_res = None
+    if args.tdb_lock:
+        root = Path(args.root or ".").resolve()
+        tdb_res = verify_tdb_lockfile(root, args.tdb_lock)
+
+    reports = [audit_file(f, strict_partial=not args.allow_partial_def) for f in files]
+    all_clean = all(r.clean for r in reports) and (tdb_res is None or tdb_res.ok)
+
+    if args.json:
+        payload: Dict[str, Any] = {
+            "ok": all_clean,
+            "files": [r.to_dict() for r in reports],
+        }
+        if tdb_res is not None:
+            payload["tdb_lock"] = tdb_res.to_dict()
+        print(json.dumps(payload, indent=2))
+    else:
+        for r in reports:
+            tag = "CLEAN" if r.clean else r.severity.upper()
+            print(f"[{tag}] {r.source_path} ({len(r.declared_theorems)} theorems, {len(r.issues)} issues)")
+            for iss in r.issues:
+                loc = f"L{iss.line} " if iss.line is not None else ""
+                print(f"  - {loc}[{iss.severity}] {iss.code}: {iss.message}")
+        if tdb_res is not None and not tdb_res.ok:
+            print(f"[FAIL] TDB lockfile mismatch: {tdb_res.mismatches or tdb_res.missing_files}")
+    return 0 if all_clean else 1
+
+
+def _cmd_verify(args: argparse.Namespace) -> int:
+    files = _collect_target_files(args.paths)
+    if not files:
+        print("No .lean files found to verify.", file=sys.stderr)
+        return 2
+
+    verifier = LeanVerifier(
+        strict_warnings=not args.no_strict_warnings,
+        run_leanchecker=args.leanchecker,
+        leanchecker_fresh=not args.fast_leanchecker,
+        check_axioms=not args.no_axioms,
+        timeout_s=args.timeout,
+    )
+    pool = ParallelLeanPool(max_workers=args.workers, verifier=verifier)
+    results_map, wall_ms = pool.verify_files(files)
+    ordered = [results_map[str(f)] for f in files]
+    all_ok = all(r.ok for r in ordered)
+
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "ok": all_ok,
+                    "lean_version": verifier.lean_version,
+                    "wall_ms": round(wall_ms, 2),
+                    "files": [r.to_dict() for r in ordered],
+                },
+                indent=2,
+            )
+        )
+    else:
+        print(f"Lean toolchain: {verifier.lean_version}")
+        for r in ordered:
+            chk = "PASS" if r.passed_leanchecker is True else ("SKIP" if r.passed_leanchecker is None else "FAIL")
+            ax = "PASS" if r.passed_axioms is True else ("SKIP" if r.passed_axioms is None else "FAIL")
+            ax_detail = ""
+            if r.axioms is not None:
+                uniq_ax = sorted({a for axs in r.axioms.axioms_by_theorem.values() for a in axs})
+                ax_set = ", ".join(uniq_ax) if uniq_ax else "none"
+                ax_detail = f"({r.axiom_check_ms:.1f}ms, {{{ax_set}}})"
+            print(
+                f"[{'PASS' if r.ok else 'FAIL'}] {r.source_path} | "
+                f"audit={'PASS' if r.passed_audit else 'FAIL'} "
+                f"lean={r.lean_compile_ms:.1f}ms "
+                f"leanchecker={chk}({r.leanchecker_ms:.1f}ms) "
+                f"axioms={ax}{ax_detail}"
+            )
+            for err in r.errors:
+                print(f"  ! {err}")
+        print(f"Total: {sum(1 for r in ordered if r.ok)}/{len(ordered)} verified in {wall_ms:.1f} ms")
+    return 0 if all_ok else 1
+
+
+def _cmd_bundle(args: argparse.Namespace) -> int:
+    if args.verify_manifest:
+        res = verify_manifest(args.directory, args.verify_manifest)
+        if args.json:
+            print(json.dumps(res, indent=2))
+        else:
+            print(f"[{'PASS' if res['ok'] else 'FAIL'}] Manifest check ({res['checked_files']} files)")
+            if res["mismatched_files"]:
+                print(f"  Mismatched: {res['mismatched_files']}")
+            if res["missing_files"]:
+                print(f"  Missing: {res['missing_files']}")
+            if res["extra_files"]:
+                print(f"  Extra: {res['extra_files']}")
+        return 0 if res["ok"] else 1
+
+    res = bundle_directory(
+        args.directory,
+        output_dir=args.out,
+        strict_warnings=not args.no_strict_warnings,
+        run_leanchecker=args.leanchecker,
+        leanchecker_fresh=not args.fast_leanchecker,
+        check_axioms=not args.no_axioms,
+        max_workers=args.workers,
+        tdb_lockfile=args.tdb_lock,
+        timeout_s=args.timeout,
+    )
+    if args.json:
+        print(json.dumps(res.to_dict(), indent=2))
+    else:
+        m = res.manifest
+        print(
+            f"[{'PASS' if res.ok else 'FAIL'}] Bundled {m['n_passed']}/{m['n_files']} files "
+            f"in {m['wall_ms']:.1f} ms"
+        )
+        print(f"  Manifest: {res.manifest_path}")
+        print(f"  Summary:  {res.summary_path}")
+    return 0 if res.ok else 1
+
+
+def run_benchmark() -> Dict[str, Any]:
+    """Run live audit, poisoned-corpus, prefix-trie, e-graph, and real Lean 4 benchmarks."""
+    # 1. Poisoned corpus self-test
+    self_test = run_poisoned_corpus_self_test()
+
+    # 2. Audit latency (ms/file) over 200 iterations on clean fixtures
+    sample_src = CLEAN_CONTROL_CORPUS[1].source
+    n_audit = 200
+    t0 = time.perf_counter()
+    for _ in range(n_audit):
+        rep = audit_source(sample_src)
+        assert rep.clean
+    audit_ms_per_file = ((time.perf_counter() - t0) * 1e3) / n_audit
+
+    # 3. MacroPrefixTrie lookup latency (µs)
+    trie = MacroPrefixTrie(
+        active_identifiers=[f"macro_nat_rule_{i}" for i in range(200)]
+    )
+    for i in range(60):
+        trie.record(
+            f"forall (x y : Nat), x + y + {i} = y + x + {i}",
+            "rw [Nat.add_comm x y]",
+            elapsed_ms=12.0,
+            theorem_name=f"thm_{i}",
+        )
+    query_goal = "forall (a b : Nat), a + b + 0 = b + a + 0"
+    n_trie = 2000
+    t0 = time.perf_counter()
+    for _ in range(n_trie):
+        hits = trie.lookup(query_goal, top_k=3)
+        assert hits
+    trie_lookup_us = ((time.perf_counter() - t0) * 1e6) / n_trie
+
+    # 4. RewriteEGraph saturation + Lean calc hint emission (µs)
+    a, b = Var("a"), Var("b")
+    lhs = binop("+", binop("+", a, Const("0")), b)
+    rhs = binop("+", b, a)
+    n_eg = 100
+    t0 = time.perf_counter()
+    calc_hint = ""
+    rw_hint = ""
+    for _ in range(n_eg):
+        eg = RewriteEGraph(standard_nat_algebra_rules())
+        eg.add(lhs)
+        eg.add(rhs)
+        eg.saturate(max_iters=3, max_nodes=400)
+        assert eg.are_equivalent(lhs, rhs)
+        rw_hint = eg.emit_lean_rw_hint(lhs, rhs) or ""
+        calc_hint = eg.emit_lean_calc(lhs, rhs) or ""
+    egraph_ms = ((time.perf_counter() - t0) * 1e3) / n_eg
+
+    # 5. Live Lean 4 + leanchecker --fresh + PersistentLeanServer benchmark
+    bench_lean_src = (
+        "prelude\n"
+        "import Init.Data.Nat.Basic\n"
+        "import Init.Data.Nat.Lemmas\n\n"
+        + sample_src
+    )
+    verifier = LeanVerifier(strict_warnings=True, run_leanchecker=True, check_axioms=True)
+    live_verify: Dict[str, Any] = {"lean_available": verifier.has_lean, "lean_version": verifier.lean_version}
+    if verifier.has_lean:
+        vr = verifier.verify_source(bench_lean_src, module_name="BenchClean")
+        live_verify.update({
+            "ok": vr.ok,
+            "lean_compile_ms": round(vr.lean_compile_ms, 2),
+            "leanchecker_ms": round(vr.leanchecker_ms, 2),
+            "axiom_check_ms": round(vr.axiom_check_ms, 2),
+            "total_ms": round(vr.total_ms, 2),
+            "passed_leanchecker": vr.passed_leanchecker,
+            "passed_axioms": vr.passed_axioms,
+            "axioms": vr.axioms.to_dict()["axioms_by_theorem"] if vr.axioms else {},
+        })
+        with PersistentLeanServer(preamble="def doubleNat (n : Nat) : Nat := n + n") as srv:
+            r1 = srv.verify_theorem(
+                "bench_inc_1",
+                "theorem bench_inc_1 (a b : Nat) : a + 0 + b = b + a",
+                rw_hint or "rw [Nat.add_zero, Nat.add_comm]",
+            )
+            r2 = srv.verify_theorem(
+                "bench_inc_2",
+                "theorem bench_inc_2 (n : Nat) : doubleNat n = 2 * n",
+                "simp [doubleNat, Nat.two_mul]",
+            )
+            live_verify["lsp_boot_ms"] = round(srv.boot_ms, 2)
+            live_verify["lsp_incremental_avg_ms"] = round((r1.elapsed_ms + r2.elapsed_ms) / 2.0, 2)
+            live_verify["lsp_both_ok"] = bool(r1.ok and r2.ok)
+
+    return {
+        "self_test": self_test,
+        "audit_ms_per_file": round(audit_ms_per_file, 4),
+        "trie_lookup_us": round(trie_lookup_us, 2),
+        "egraph_saturate_and_hint_ms": round(egraph_ms, 3),
+        "egraph_rw_hint": rw_hint,
+        "egraph_calc_lines": len(calc_hint.splitlines()),
+        "live_verify": live_verify,
+    }
+
+
+def _cmd_bench(args: argparse.Namespace) -> int:
+    data = run_benchmark()
+    if args.json:
+        print(json.dumps(data, indent=2))
+    else:
+        st = data["self_test"]
+        lv = data["live_verify"]
+        print("=== lean-forge benchmark ===")
+        print(f"Poisoned-corpus catch rate: {st['poisoned_caught']}/{st['poisoned_total']} (FN={st['false_negatives']}, FP={st['false_positives']})")
+        print(f"Static audit latency:       {data['audit_ms_per_file']:.4f} ms/file")
+        print(f"MacroPrefixTrie lookup:     {data['trie_lookup_us']:.2f} us")
+        print(f"RewriteEGraph sat+hint:     {data['egraph_saturate_and_hint_ms']:.3f} ms ({data['egraph_rw_hint']})")
+        if lv.get("lean_available"):
+            print(f"Lean toolchain:             {lv['lean_version']}")
+            print(
+                f"Cold lean + leanchecker:    compile={lv['lean_compile_ms']:.1f} ms, "
+                f"leanchecker --fresh={lv['leanchecker_ms']:.1f} ms, "
+                f"axioms={lv['axiom_check_ms']:.1f} ms (ok={lv['ok']})"
+            )
+            print(
+                f"Warm LSP server:            boot={lv.get('lsp_boot_ms', 0.0):.1f} ms, "
+                f"incremental={lv.get('lsp_incremental_avg_ms', 0.0):.1f} ms/theorem (ok={lv.get('lsp_both_ok')})"
+            )
+        else:
+            print("Lean toolchain:             unavailable")
+    return 0 if data["self_test"]["ok"] else 1
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="lean-forge",
+        description="Lean 4 hostile spec-vacuity auditor, parallel kernel verifier, and release bundler.",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_aud = sub.add_parser("audit", help="Run hostile TDB & spec-vacuity audit on .lean files")
+    p_aud.add_argument("paths", nargs="*", help="Files or directories to audit")
+    p_aud.add_argument("--self-test", action="store_true", help="Run built-in poisoned-corpus self-test")
+    p_aud.add_argument("--tdb-lock", help="Verify against an existing TDB SHA-256 lockfile JSON")
+    p_aud.add_argument("--create-lock", help="Create a TDB SHA-256 lockfile JSON for the given files")
+    p_aud.add_argument("--root", help="Root directory for relative lockfile paths")
+    p_aud.add_argument("--allow-partial-def", action="store_true", help="Downgrade partial def from critical to warning")
+    p_aud.add_argument("--json", action="store_true", help="Output JSON")
+    p_aud.set_defaults(func=_cmd_audit)
+
+    p_ver = sub.add_parser("verify", help="Audit and verify .lean files with lean + leanchecker --fresh + axioms")
+    p_ver.add_argument("paths", nargs="+", help="Files or directories to verify")
+    p_ver.add_argument("--workers", type=int, default=4, help="Parallel worker count")
+    p_ver.add_argument("--timeout", type=float, default=60.0, help="Per-file timeout in seconds")
+    p_ver.add_argument(
+        "--leanchecker",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Run leanchecker replay (default: enabled; use --no-leanchecker to skip)",
+    )
+    p_ver.add_argument("--fast-leanchecker", action="store_true", help="Use module-only leanchecker (omit --fresh)")
+    p_ver.add_argument("--no-strict-warnings", action="store_true", help="Disable -DwarningAsError=true")
+    p_ver.add_argument("--no-axioms", action="store_true", help="Skip #print axioms check")
+    p_ver.add_argument("--json", action="store_true", help="Output JSON")
+    p_ver.set_defaults(func=_cmd_verify)
+
+    p_bun = sub.add_parser("bundle", help="Audit, verify, and bundle a directory into VERIFICATION_MANIFEST.json")
+    p_bun.add_argument("directory", help="Directory containing .lean proofs")
+    p_bun.add_argument("--out", help="Output directory for manifest & summary (defaults to target directory)")
+    p_bun.add_argument("--workers", type=int, default=4, help="Parallel worker count")
+    p_bun.add_argument("--timeout", type=float, default=60.0, help="Per-file timeout in seconds")
+    p_bun.add_argument("--tdb-lock", help="Optional TDB SHA-256 lockfile to check before bundling")
+    p_bun.add_argument("--verify-manifest", help="Verify directory files against an existing VERIFICATION_MANIFEST.json")
+    p_bun.add_argument(
+        "--leanchecker",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Run leanchecker replay (default: enabled; use --no-leanchecker to skip)",
+    )
+    p_bun.add_argument("--fast-leanchecker", action="store_true", help="Use module-only leanchecker (omit --fresh)")
+    p_bun.add_argument("--no-strict-warnings", action="store_true", help="Disable -DwarningAsError=true")
+    p_bun.add_argument("--no-axioms", action="store_true", help="Skip #print axioms check")
+    p_bun.add_argument("--json", action="store_true", help="Output JSON")
+    p_bun.set_defaults(func=_cmd_bundle)
+
+    p_bench = sub.add_parser("bench", help="Run audit, trie, e-graph, and live Lean verification benchmark")
+    p_bench.add_argument("--json", action="store_true", help="Output JSON")
+    p_bench.set_defaults(func=_cmd_bench)
+
+    return parser
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    return int(args.func(args))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

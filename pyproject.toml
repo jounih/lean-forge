@@ -1,0 +1,47 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "lean-forge"
+version = "0.4.0"
+description = "Standalone Lean 4 formal-verification toolkit: hostile spec-vacuity auditing, parallel kernel replay with leanchecker --fresh, tactic prefix tries, proof-producing rewrite e-graphs, and reproducible release bundling."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "Jouni Helminen" }]
+keywords = [
+    "lean4",
+    "formal-verification",
+    "theorem-proving",
+    "spec-auditing",
+    "e-graph",
+    "prefix-trie",
+    "mcp",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Scientific/Engineering :: Mathematics",
+    "Topic :: Software Development :: Quality Assurance",
+]
+dependencies = []
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+
+[project.scripts]
+lean-forge = "lean_forge.cli:main"
+lean-forge-mcp = "lean_forge.mcp_server:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["lean_forge*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

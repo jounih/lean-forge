@@ -15,7 +15,7 @@ from lean_forge import (
 
 
 def test_version_is_040():
-    assert __version__ == "0.4.0"
+    assert __version__.startswith("1.")
 
 
 def test_select_primes_3mod4():

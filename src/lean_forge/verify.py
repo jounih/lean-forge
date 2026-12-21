@@ -1056,6 +1056,7 @@ class ParallelLeanPool:
         *,
         run_leanchecker: Optional[bool] = None,
         check_axioms: Optional[bool] = None,
+        check_environment: Optional[bool] = None,
     ) -> Tuple[Dict[str, VerifyResult], float]:
         """Verify ``[(item_id, lean_source), ...]`` concurrently.
 
@@ -1072,6 +1073,7 @@ class ParallelLeanPool:
                 module_name=item_id,
                 run_leanchecker=run_leanchecker,
                 check_axioms=check_axioms,
+                check_environment=check_environment,
             )
             return item_id, res
 
@@ -1094,11 +1096,61 @@ class ParallelLeanPool:
         *,
         run_leanchecker: Optional[bool] = None,
         check_axioms: Optional[bool] = None,
+        check_environment: Optional[bool] = None,
+        project_root: Optional[str | Path] = None,
+        shared_build_dir: bool = True,
     ) -> Tuple[Dict[str, VerifyResult], float]:
-        """Verify a sequence of ``.lean`` files concurrently."""
+        """Verify a sequence of ``.lean`` files concurrently with topological ``LEAN_PATH`` waves."""
         if not paths:
             return {}, 0.0
         t0 = time.perf_counter()
+
+        path_map: Dict[Path, str] = {Path(p).resolve(): str(p) for p in paths}
+        resolved_list = list(path_map.keys())
+        root = (
+            Path(project_root).resolve()
+            if project_root is not None
+            else discover_project_root(resolved_list[0])
+        )
+        all_under_root = all(
+            (rp == root or root in rp.parents) for rp in resolved_list
+        )
+        has_local_deps = all_under_root and any(
+            extract_local_imports(rp, root) for rp in resolved_list
+        )
+
+        if shared_build_dir and has_local_deps:
+            waves, _ = topological_import_waves(resolved_list, root)
+            requested = set(resolved_list)
+            out: Dict[str, VerifyResult] = {}
+            with tempfile.TemporaryDirectory(prefix="lean_forge_pool_") as bld_td:
+                bld_path = Path(bld_td)
+
+                def _run_wave_item(rp: Path) -> Tuple[Path, VerifyResult]:
+                    res = self.verifier.verify_file(
+                        rp,
+                        run_leanchecker=run_leanchecker,
+                        check_axioms=check_axioms,
+                        check_environment=check_environment,
+                        project_root=root,
+                        build_dir=bld_path,
+                        precompiled_deps=True,
+                    )
+                    return rp, res
+
+                for wave in waves:
+                    if self.max_workers == 1 or len(wave) == 1:
+                        wave_results = [_run_wave_item(rp) for rp in wave]
+                    else:
+                        wave_results = []
+                        with concurrent.futures.ThreadPoolExecutor(max_workers=self.max_workers) as ex:
+                            futs = [ex.submit(_run_wave_item, rp) for rp in wave]
+                            for fut in concurrent.futures.as_completed(futs):
+                                wave_results.append(fut.result())
+                    for rp, res in wave_results:
+                        if rp in requested:
+                            out[path_map[rp]] = res
+            return out, (time.perf_counter() - t0) * 1e3
 
         def _one(p: str | Path) -> Tuple[str, VerifyResult]:
             ps = str(p)
@@ -1106,10 +1158,12 @@ class ParallelLeanPool:
                 p,
                 run_leanchecker=run_leanchecker,
                 check_axioms=check_axioms,
+                check_environment=check_environment,
+                project_root=project_root,
             )
             return ps, res
 
-        out: Dict[str, VerifyResult] = {}
+        out = {}
         if self.max_workers == 1 or len(paths) == 1:
             for p in paths:
                 k, r = _one(p)

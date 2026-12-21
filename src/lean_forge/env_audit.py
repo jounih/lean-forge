@@ -83,17 +83,28 @@ private def isFromToolchain (env : Environment) (n : Name) : Bool :=
     isToolchainMod modName
   | none => false
 
+private def isDigitsList (cs : List Char) : Bool :=
+  !cs.isEmpty && cs.all Char.isDigit
+
+private def isCompilerEqLemma (n : Name) : Bool :=
+  match n with
+  | .str _ suffix =>
+    let cs := suffix.toList
+    suffix == "eq_def" ||
+    (suffix.startsWith "eq_" && isDigitsList (cs.drop 3)) ||
+    (suffix.startsWith "congr_eq_" && isDigitsList (cs.drop 9)) ||
+    (suffix.startsWith "match_" && isDigitsList (cs.drop 6))
+  | _ => false
+
 private def isInternalHelper (n : Name) : Bool :=
   if n.isInternal then true
+  else if isCompilerEqLemma n then true
   else
     let s := n.toString
     s.endsWith "._unsafe_rec" || s.endsWith "._cstage1" || s.endsWith "._cstage2" ||
-    s.endsWith ".eq_def" || s.endsWith ".casesOn" || s.endsWith ".recOn" ||
+    s.endsWith ".casesOn" || s.endsWith ".recOn" ||
     s.endsWith ".brecOn" || s.endsWith ".below" || s.endsWith ".noConfusion" ||
-    s.endsWith ".noConfusionType" || s.endsWith ".binductionOn" || s.endsWith ".injEq" ||
-    (s.splitOn ".match_").length > 1 ||
-    (s.splitOn ".congr_eq_").length > 1 ||
-    (s.splitOn ".eq_").length > 1
+    s.endsWith ".noConfusionType" || s.endsWith ".binductionOn" || s.endsWith ".injEq"
 
 private def constKindStr : ConstantInfo → String
   | .thmInfo _ => "thm"
@@ -856,6 +867,28 @@ def audit_file_environment(
     target_path = Path(path).resolve()
     root = Path(project_root).resolve() if project_root is not None else discover_project_root(target_path)
     mod_name = path_to_module_name(target_path, root)
+    top_seg = mod_name.split(".", 1)[0]
+    if top_seg in ("Init", "Std", "Lean", "Lake"):
+        return EnvironmentAuditReport(
+            ran=False,
+            ok=False,
+            degraded=False,
+            module_name=mod_name,
+            audited_theorems=(),
+            audited_declarations=(),
+            axioms_by_theorem={},
+            findings=(
+                EnvAuditFinding(
+                    theorem=mod_name,
+                    constant=mod_name,
+                    kind="toolchain_module_spoof",
+                    detail=f"Local module `{mod_name}` collides with reserved Lean toolchain prefix `{top_seg}`.",
+                ),
+            ),
+            backend="spoof_guard",
+            elapsed_ms=(time.perf_counter() - t0) * 1e3,
+            error=f"Local module `{mod_name}` collides with reserved Lean toolchain prefix `{top_seg}`",
+        )
 
     resolved_lean = _resolve_tool(lean_bin)
     if not resolved_lean:

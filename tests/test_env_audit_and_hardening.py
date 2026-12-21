@@ -328,6 +328,15 @@ def test_live_multifile_lean_path_verify_file_and_bundle(tmp_path: Path) -> None
     assert verify_manifest(proj, bres.manifest_path)["ok"] is True
     assert list(proj.rglob("*.olean")) == []
 
+    # 3. ParallelLeanPool.verify_files uses shared-LEAN_PATH topological waves cleanly
+    from lean_forge.verify import ParallelLeanPool
+
+    pool = ParallelLeanPool(max_workers=2)
+    pool_res, _ = pool.verify_files([pkg / "Base.lean", pkg / "Mid.lean", main_file], project_root=proj)
+    assert len(pool_res) == 3
+    assert all(r.ok for r in pool_res.values()), {k: r.errors for k, r in pool_res.items()}
+    assert list(proj.rglob("*.olean")) == []
+
 
 @pytest.mark.skipif(LEAN_BIN is None, reason="lean binary not installed")
 def test_live_multifile_transitive_imported_axiom_caught_by_env_audit(tmp_path: Path) -> None:
@@ -358,3 +367,44 @@ def test_live_multifile_transitive_imported_axiom_caught_by_env_audit(tmp_path: 
     assert res.passed_audit is True
     assert res.passed_env_audit is False
     assert res.ok is False
+
+
+@pytest.mark.skipif(LEAN_BIN is None, reason="lean binary not installed")
+def test_v11_eq_cheat_evasion_and_toolchain_spoof_blocked(tmp_path: Path) -> None:
+    """v1.1.0 hardening: `foo.eq_cheat` must NOT be skipped as an internal helper, and local `Init.lean` must be blocked."""
+    cheat_src = (
+        "prelude\nimport Init.Data.Nat.Basic\n"
+        "axiom bad_ax : 2 + 2 = 5\n"
+        "theorem foo.eq_cheat : 2 + 2 = 5 := bad_ax\n"
+    )
+    rep = audit_source_environment(cheat_src, module_name="EqCheatTest")
+    assert rep.ran is True
+    assert rep.ok is False
+    assert "nonstandard_axiom" in rep.finding_kinds
+    assert any(f.theorem == "foo.eq_cheat" for f in rep.findings)
+
+    # Toolchain spoof guard: a local project file named `Init.lean` cannot masquerade as toolchain
+    spoof = tmp_path / "Init.lean"
+    spoof.write_text("theorem t : True := True.intro\n", encoding="utf-8")
+    spoof_rep = audit_file_environment(spoof, project_root=tmp_path)
+    assert spoof_rep.ok is False
+    assert "toolchain_module_spoof" in spoof_rep.finding_kinds
+
+
+@pytest.mark.skipif(LEAN_BIN is None, reason="lean binary not installed")
+def test_v11_cli_env_audit_and_mcp_tool(tmp_path: Path) -> None:
+    """v1.1.0 CLI `env-audit` subcommand & MCP `lean_forge_env_audit` tool work end-to-end."""
+    from lean_forge.cli import main as cli_main
+    from lean_forge.mcp_server import call_tool
+
+    clean_f = tmp_path / "CleanV11.lean"
+    clean_f.write_text(
+        "prelude\nimport Init.Data.Nat.Basic\n"
+        "theorem clean_v11 (n : Nat) : n + 0 = n := Nat.add_zero n\n",
+        encoding="utf-8",
+    )
+    assert cli_main(["env-audit", str(clean_f), "--project-root", str(tmp_path), "--json"]) == 0
+    mcp_res = call_tool("lean_forge_env_audit", {"path": str(clean_f), "project_root": str(tmp_path)})
+    assert mcp_res["ran"] is True
+    assert mcp_res["ok"] is True
+    assert mcp_res["findings"] == []

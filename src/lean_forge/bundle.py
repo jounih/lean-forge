@@ -81,8 +81,8 @@ def render_verification_summary(manifest: Dict[str, Any]) -> str:
         f"- **Generated (UTC):** `{manifest.get('generated_utc', '')}`",
         f"- **Bundle Wall Time:** `{manifest.get('wall_ms', 0.0):.1f} ms`",
         "",
-        "| File | SHA-256 (short) | Audit | Lean | `leanchecker --fresh` | Axioms | Time (ms) |",
-        "| --- | --- | --- | --- | --- | --- | ---: |",
+        "| File | SHA-256 (short) | Audit | Lean | `leanchecker --fresh` | Env Audit | Axioms | Time (ms) |",
+        "| --- | --- | --- | --- | --- | --- | --- | ---: |",
     ]
     for entry in manifest.get("files", []):
         rel = entry["file"]
@@ -91,10 +91,12 @@ def render_verification_summary(manifest: Dict[str, Any]) -> str:
         ln = "PASS" if entry["passed_lean"] else "FAIL"
         chk_val = entry["passed_leanchecker"]
         chk_s = "PASS" if chk_val is True else ("SKIP" if chk_val is None else "FAIL")
+        env_val = entry.get("passed_env_audit")
+        env_s = "PASS" if env_val is True else ("SKIP" if env_val is None else "FAIL")
         ax_val = entry["passed_axioms"]
         ax_s = "PASS" if ax_val is True else ("SKIP" if ax_val is None else "FAIL")
         lines.append(
-            f"| `{rel}` | `{short_sha}` | {aud} | {ln} | {chk_s} | {ax_s} | {entry['total_ms']:.1f} |"
+            f"| `{rel}` | `{short_sha}` | {aud} | {ln} | {chk_s} | {env_s} | {ax_s} | {entry['total_ms']:.1f} |"
         )
     lines.append("")
     return "\n".join(lines)

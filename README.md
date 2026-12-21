@@ -1,6 +1,6 @@
-# lean-forge
+# lean-forge v1.1.0
 
-**Standalone, zero-dependency Lean 4 formal-verification toolkit** for catching specification cheating and vacuity, accelerating proof verification, and producing clean-room release bundles.
+**Standalone, zero-dependency Lean 4 formal-verification toolkit** for catching specification cheating and vacuity, auditing compiled Lean `.olean` environments, accelerating multi-file verification, and producing clean-room release bundles.
 
 Pure Python standard library core (`dependencies = []`, Python 3.10+, MIT license).
 
@@ -10,17 +10,18 @@ Pure Python standard library core (`dependencies = []`, Python 3.10+, MIT licens
 
 Formal-verification pipelines — especially those pairing Lean 4 with automated theorem provers or LLM agents — fail in two recurring ways:
 
-1. **Silent proof & specification cheating**: A file compiles cleanly, yet smuggles in `sorry`, `admit`, `native_decide`, `@[extern]`, `unsafe`, `set_option ... false`, contradictory hypotheses (`0 = 1`, `a < b ∧ b < a`), trivial `True` goals, shadowed core definitions (`def Nat.Prime ... := True`), or unwitnessed phantom quantifiers (where an assumed function never appears in the conclusion and has no existence proof).
-2. **Slow verification & ad-hoc release artifacts**: Cold-spawning `lean` on every proof attempt costs hundreds of milliseconds per theorem, and sharing verified Lean code lacks a standard tamper-evident manifest tying SHA-256 checksums, Lean version, `#print axioms`, and `leanchecker --fresh` replay together.
+1. **Silent proof & specification cheating**: A file compiles cleanly, yet smuggles in `sorry`, `admit`, `native_decide`, `@[extern]`, `unsafe`, `set_option ... false`, contradictory hypotheses (`0 = 1`, `a < b ∧ b < a`), trivial `True` goals, shadowed core definitions (`def Nat.Prime ... := True`), macro-generated axioms, toolchain-module spoofing (`Init.lean`), or unwitnessed phantom quantifiers (where an assumed function never appears in the conclusion and has no existence proof).
+2. **Slow verification & ad-hoc release artifacts**: Cold-spawning `lean` on every proof attempt costs hundreds of milliseconds per theorem, multi-file repositories need topological `LEAN_PATH` builds, and sharing verified Lean code lacks a standard tamper-evident manifest tying SHA-256 checksums, Lean version, compiled `Environment` axiom walks, and `leanchecker --fresh` replay together.
 
-`lean-forge` packages four focused, zero-dependency modules plus a CLI and MCP server:
+`lean-forge` packages five focused, zero-dependency modules plus a CLI and MCP server:
 
 | Module | What it does |
 | --- | --- |
 | `lean_forge.audit` | Hostile proof-integrity & spec-vacuity auditor, SHA-256 Trusted Definition Base (TDB) lockfiles, and a built-in 17-fixture adversarial self-test corpus. |
-| `lean_forge.verify` | `LeanVerifier` (`lean -DwarningAsError=true` + `leanchecker --fresh` + `#print axioms`), `ParallelLeanPool`, and `PersistentLeanServer` (warm in-RAM LSP verification in ~5 ms/theorem). |
+| `lean_forge.env_audit` | Post-elaboration Lean `Environment` constant walker (inspects compiled `.olean` binaries for transitive `sorryAx`, `ofReduceBool`/`trustCompiler`, custom axioms, `opaque`/`unsafe`/`extern`, and spoofed toolchain modules) plus topological multi-file `LEAN_PATH` dependency resolution. |
+| `lean_forge.verify` | Fail-closed `LeanVerifier` (`lean -DwarningAsError=true` + `leanchecker --fresh` + compiled `Environment` walk + `#print axioms`), topological-wave `ParallelLeanPool`, and `PersistentLeanServer` (warm in-RAM LSP verification in ~5 ms/theorem). |
 | `lean_forge.accel` | Dependency-free `MacroPrefixTrie` (alpha-invariant goal-signature tactic caching & identifier prefix autocomplete) and `RewriteEGraph` (β-NF algebraic equality saturation emitting Lean 4 `rw`/`calc` hints). |
-| `lean_forge.bundle` | One-command clean-room release bundler generating `VERIFICATION_MANIFEST.json` + `VERIFICATION_SUMMARY.md` with SHA-256 tamper verification. |
+| `lean_forge.bundle` | One-command multi-file clean-room release bundler generating `VERIFICATION_MANIFEST.json` + `VERIFICATION_SUMMARY.md` (with `Env Audit` column) and SHA-256 tamper verification. |
 
 ---
 
@@ -138,6 +139,7 @@ assert full_res.ok
 `lean-forge-mcp` speaks JSON-RPC 2.0 over stdio (both newline-delimited JSON and `Content-Length` framing) with zero external dependencies and exposes:
 
 - `lean_forge_audit`
+- `lean_forge_env_audit`
 - `lean_forge_verify`
 - `lean_forge_bundle`
 - `lean_forge_self_test`

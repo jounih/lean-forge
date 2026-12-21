@@ -28,6 +28,7 @@ from .accel import (
 )
 from .audit import audit_source, run_poisoned_corpus_self_test
 from .bundle import bundle_directory
+from .env_audit import audit_file_environment, audit_source_environment
 from .verify import LeanVerifier
 
 SERVER_INFO: Dict[str, str] = {
@@ -61,17 +62,32 @@ TOOLS: List[Dict[str, Any]] = [
     },
     {
         "name": "lean_forge_verify",
-        "description": "Audit and verify Lean 4 source with lean, leanchecker --fresh, and #print axioms.",
+        "description": "Audit and verify Lean 4 source with lean, leanchecker --fresh, Environment constant walk, and #print axioms.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "source": {"type": "string", "description": "Lean 4 source code to verify."},
                 "strict_warnings": {"type": "boolean", "default": True},
                 "run_leanchecker": {"type": "boolean", "default": True},
+                "allow_missing_leanchecker": {"type": "boolean", "default": False},
                 "check_axioms": {"type": "boolean", "default": True},
+                "check_environment": {"type": "boolean", "default": True},
                 "timeout_s": {"type": "number", "default": 60.0},
             },
             "required": ["source"],
+        },
+    },
+    {
+        "name": "lean_forge_env_audit",
+        "description": "Walk the compiled Lean 4 Environment constant graph for sorryAx, extern, implemented_by, unsafe, partial, and non-standard axioms.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "Path to a .lean file to compile and audit."},
+                "source": {"type": "string", "description": "Alternative raw Lean 4 source string to audit."},
+                "project_root": {"type": "string", "description": "Optional project root for local imports."},
+                "timeout_s": {"type": "number", "default": 60.0},
+            },
         },
     },
     {
@@ -84,6 +100,8 @@ TOOLS: List[Dict[str, Any]] = [
                 "output_dir": {"type": "string", "description": "Optional output directory for manifest."},
                 "max_workers": {"type": "integer", "default": 4},
                 "run_leanchecker": {"type": "boolean", "default": True},
+                "allow_missing_leanchecker": {"type": "boolean", "default": False},
+                "check_environment": {"type": "boolean", "default": True},
             },
             "required": ["directory"],
         },
@@ -193,11 +211,27 @@ def call_tool(name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
         verifier = LeanVerifier(
             strict_warnings=bool(arguments.get("strict_warnings", True)),
             run_leanchecker=bool(arguments.get("run_leanchecker", True)),
+            allow_missing_leanchecker=bool(arguments.get("allow_missing_leanchecker", False)),
             check_axioms=bool(arguments.get("check_axioms", True)),
+            check_environment=bool(arguments.get("check_environment", True)),
             timeout_s=float(arguments.get("timeout_s", 60.0)),
         )
         res = verifier.verify_source(str(arguments["source"]))
         return res.to_dict()
+
+    if name == "lean_forge_env_audit":
+        timeout_s = float(arguments.get("timeout_s", 60.0))
+        if arguments.get("path"):
+            rep = audit_file_environment(
+                str(arguments["path"]),
+                project_root=arguments.get("project_root"),
+                timeout_s=timeout_s,
+            )
+            return rep.to_dict()
+        if arguments.get("source"):
+            rep = audit_source_environment(str(arguments["source"]), timeout_s=timeout_s)
+            return rep.to_dict()
+        raise ValueError("lean_forge_env_audit requires either 'path' or 'source'")
 
     if name == "lean_forge_bundle":
         res = bundle_directory(
@@ -205,6 +239,8 @@ def call_tool(name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
             output_dir=arguments.get("output_dir"),
             max_workers=int(arguments.get("max_workers", 4)),
             run_leanchecker=bool(arguments.get("run_leanchecker", True)),
+            allow_missing_leanchecker=bool(arguments.get("allow_missing_leanchecker", False)),
+            check_environment=bool(arguments.get("check_environment", True)),
         )
         return res.to_dict()
 

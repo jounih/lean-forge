@@ -13,7 +13,7 @@ from lean_forge import (
 
 
 def test_version_is_030() -> None:
-    assert __version__ == "0.4.0"
+    assert __version__.startswith("1.")
 
 
 def test_bms_seed_and_strict_descent_across_heights_1_2_3() -> None:

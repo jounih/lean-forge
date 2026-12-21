@@ -28,6 +28,7 @@ from .audit import (
     verify_tdb_lockfile,
 )
 from .bundle import bundle_directory, discover_lean_files, verify_manifest
+from .env_audit import audit_file_environment
 from .verify import LeanVerifier, ParallelLeanPool, PersistentLeanServer
 
 
@@ -122,7 +123,10 @@ def _cmd_verify(args: argparse.Namespace) -> int:
         strict_warnings=not args.no_strict_warnings,
         run_leanchecker=args.leanchecker,
         leanchecker_fresh=not args.fast_leanchecker,
+        allow_missing_leanchecker=args.allow_missing_leanchecker,
         check_axioms=not args.no_axioms,
+        check_environment=not args.no_env_audit,
+        allow_degraded_env_audit=args.allow_degraded_env_audit,
         timeout_s=args.timeout,
     )
     pool = ParallelLeanPool(max_workers=args.workers, verifier=verifier)
@@ -146,6 +150,7 @@ def _cmd_verify(args: argparse.Namespace) -> int:
         print(f"Lean toolchain: {verifier.lean_version}")
         for r in ordered:
             chk = "PASS" if r.passed_leanchecker is True else ("SKIP" if r.passed_leanchecker is None else "FAIL")
+            env_s = "PASS" if r.passed_env_audit is True else ("SKIP" if r.passed_env_audit is None else "FAIL")
             ax = "PASS" if r.passed_axioms is True else ("SKIP" if r.passed_axioms is None else "FAIL")
             ax_detail = ""
             if r.axioms is not None:
@@ -157,11 +162,43 @@ def _cmd_verify(args: argparse.Namespace) -> int:
                 f"audit={'PASS' if r.passed_audit else 'FAIL'} "
                 f"lean={r.lean_compile_ms:.1f}ms "
                 f"leanchecker={chk}({r.leanchecker_ms:.1f}ms) "
+                f"env_audit={env_s} "
                 f"axioms={ax}{ax_detail}"
             )
             for err in r.errors:
                 print(f"  ! {err}")
         print(f"Total: {sum(1 for r in ordered if r.ok)}/{len(ordered)} verified in {wall_ms:.1f} ms")
+    return 0 if all_ok else 1
+
+
+def _cmd_env_audit(args: argparse.Namespace) -> int:
+    files = _collect_target_files(args.paths)
+    if not files:
+        print("No .lean files found for env-audit.", file=sys.stderr)
+        return 2
+    reports = [
+        audit_file_environment(
+            f,
+            project_root=args.project_root,
+            timeout_s=args.timeout,
+            allow_degraded=args.allow_degraded_env_audit,
+        )
+        for f in files
+    ]
+    all_ok = all(r.ok for r in reports)
+    if args.json:
+        print(json.dumps({"ok": all_ok, "files": [r.to_dict() for r in reports]}, indent=2))
+    else:
+        for f, r in zip(files, reports):
+            print(
+                f"[{'PASS' if r.ok else 'FAIL'}] {f} | backend={r.backend} "
+                f"theorems={len(r.audited_theorems)} visited={r.constants_visited} "
+                f"findings={len(r.findings)} ({r.elapsed_ms:.1f}ms)"
+            )
+            for fd in r.findings:
+                print(f"  - [{fd.kind}] {fd.theorem} -> {fd.constant}: {fd.detail}")
+            if r.error:
+                print(f"  ! {r.error}")
     return 0 if all_ok else 1
 
 
@@ -186,7 +223,9 @@ def _cmd_bundle(args: argparse.Namespace) -> int:
         strict_warnings=not args.no_strict_warnings,
         run_leanchecker=args.leanchecker,
         leanchecker_fresh=not args.fast_leanchecker,
+        allow_missing_leanchecker=args.allow_missing_leanchecker,
         check_axioms=not args.no_axioms,
+        check_environment=not args.no_env_audit,
         max_workers=args.workers,
         tdb_lockfile=args.tdb_lock,
         timeout_s=args.timeout,
@@ -358,10 +397,21 @@ def build_parser() -> argparse.ArgumentParser:
         help="Run leanchecker replay (default: enabled; use --no-leanchecker to skip)",
     )
     p_ver.add_argument("--fast-leanchecker", action="store_true", help="Use module-only leanchecker (omit --fresh)")
+    p_ver.add_argument("--allow-missing-leanchecker", action="store_true", help="Do not fail if leanchecker binary is missing")
     p_ver.add_argument("--no-strict-warnings", action="store_true", help="Disable -DwarningAsError=true")
     p_ver.add_argument("--no-axioms", action="store_true", help="Skip #print axioms check")
+    p_ver.add_argument("--no-env-audit", action="store_true", help="Skip compiled Lean Environment constant walk")
+    p_ver.add_argument("--allow-degraded-env-audit", action="store_true", help="Permit degraded Environment audit when lean is missing")
     p_ver.add_argument("--json", action="store_true", help="Output JSON")
     p_ver.set_defaults(func=_cmd_verify)
+
+    p_ea = sub.add_parser("env-audit", help="Run compiled Lean 4 Environment constant walker on .lean files")
+    p_ea.add_argument("paths", nargs="+", help="Files or directories to audit")
+    p_ea.add_argument("--project-root", help="Optional Lean project root directory")
+    p_ea.add_argument("--timeout", type=float, default=60.0, help="Per-file timeout in seconds")
+    p_ea.add_argument("--allow-degraded-env-audit", action="store_true", help="Permit degraded mode if lean is unavailable")
+    p_ea.add_argument("--json", action="store_true", help="Output JSON")
+    p_ea.set_defaults(func=_cmd_env_audit)
 
     p_bun = sub.add_parser("bundle", help="Audit, verify, and bundle a directory into VERIFICATION_MANIFEST.json")
     p_bun.add_argument("directory", help="Directory containing .lean proofs")
@@ -377,8 +427,10 @@ def build_parser() -> argparse.ArgumentParser:
         help="Run leanchecker replay (default: enabled; use --no-leanchecker to skip)",
     )
     p_bun.add_argument("--fast-leanchecker", action="store_true", help="Use module-only leanchecker (omit --fresh)")
+    p_bun.add_argument("--allow-missing-leanchecker", action="store_true", help="Do not fail if leanchecker binary is missing")
     p_bun.add_argument("--no-strict-warnings", action="store_true", help="Disable -DwarningAsError=true")
     p_bun.add_argument("--no-axioms", action="store_true", help="Skip #print axioms check")
+    p_bun.add_argument("--no-env-audit", action="store_true", help="Skip compiled Lean Environment constant walk")
     p_bun.add_argument("--json", action="store_true", help="Output JSON")
     p_bun.set_defaults(func=_cmd_bundle)
 

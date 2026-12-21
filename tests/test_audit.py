@@ -113,3 +113,69 @@ def test_tdb_sha256_lockfile_detects_tampering(tmp_path: Path) -> None:
     rep = audit_file(challenge)
     assert not rep.ok
     assert "trivial_predicate_def" in rep.issue_codes
+
+
+def test_semantic_vacuity_nat_fin0_equalities_and_bypasses() -> None:
+    # 1. Nat < 0 and Nat subtraction impossible hypotheses / underflows
+    for src in (
+        "theorem t (n : Nat) (h : n < 0) : 2 + 2 = 5 := by omega\n",
+        "theorem t (n : Nat) (h : 0 > n) : 2 + 2 = 5 := by omega\n",
+        "theorem t (a b : Nat) (h : a - b < 0) : 2 + 2 = 5 := by omega\n",
+        "theorem t (n : Nat) (h : 0 - n > 0) : 2 + 2 = 5 := by omega\n",
+        "theorem t (n : Nat) (h : n - n ≠ 0) : 2 + 2 = 5 := by omega\n",
+        "theorem t (a b : Nat) (h : a - b > a) : 2 + 2 = 5 := by omega\n",
+        "theorem t (n : Nat) (h : n + 1 = 0) : 2 + 2 = 5 := by omega\n",
+        "theorem t (a b : Nat) (h : a + b < a) : 2 + 2 = 5 := by omega\n",
+        "theorem t (n : Nat) : 0 - n = 0 := Nat.zero_sub n\n",
+    ):
+        rep = audit_source(src)
+        assert not rep.ok, f"Missed Nat vacuity in:\n{src}"
+        assert "nat_vacuity" in rep.issue_codes, f"Expected nat_vacuity, got {rep.issue_codes} for:\n{src}"
+
+    # 2. Signed Int `< 0` and legitimate Nat subtraction identities must NOT false-positive
+    for clean_src in (
+        "theorem int_neg_ok (x : Int) (h : x < 0) : x ≤ 0 := Int.le_of_lt h\n",
+        "theorem nat_sub_add_ok (a b : Nat) (h : b ≤ a) : a - b + b = a := Nat.sub_add_cancel h\n",
+    ):
+        rep = audit_source(clean_src)
+        assert rep.ok and rep.clean, f"False positive {rep.issue_codes} on:\n{clean_src}"
+
+    # 3. Fin 0 and empty-domain quantifiers
+    for src in (
+        "theorem t (i : Fin 0) : 2 + 2 = 5 := Fin.elim0 i\n",
+        "theorem t : ∀ i : Fin 0, 2 + 2 = 5 := fun i => Fin.elim0 i\n",
+        "theorem t : Fin 0 → 2 + 2 = 5 := Fin.elim0\n",
+        "theorem t (i : Fin (2 - 5)) : 2 + 2 = 5 := Fin.elim0 i\n",
+        "theorem t (n : Nat) (hn : n = 0) (i : Fin n) : 2 + 2 = 5 := by subst hn; exact Fin.elim0 i\n",
+        "theorem t (x : Empty) : 2 + 2 = 5 := Empty.elim x\n",
+    ):
+        rep = audit_source(src)
+        assert not rep.ok, f"Missed empty domain in:\n{src}"
+        assert "empty_domain_quantifier" in rep.issue_codes, f"Got {rep.issue_codes} for:\n{src}"
+
+    # 4. Contradictory equality hypotheses (including transitive, bool, constructor clash, conjunction)
+    for src in (
+        "theorem t (h : 0 = 1) : 2 + 2 = 5 := by cases h\n",
+        "theorem t (h : true = false) : 2 + 2 = 5 := by cases h\n",
+        "theorem t (n : Nat) (h1 : n = 0) (h2 : n = 1) : 2 + 2 = 5 := by omega\n",
+        "theorem t (n : Nat) (h1 : n = 0) (h2 : 0 < n) : 2 + 2 = 5 := by omega\n",
+        "theorem t (x : Nat) (h : none = some x) : 2 + 2 = 5 := by cases h\n",
+        "theorem t (a b : Nat) (h : 0 = 1 ∧ a < b) : 2 + 2 = 5 := by cases h.1\n",
+    ):
+        rep = audit_source(src)
+        assert not rep.ok, f"Missed equality contradiction in:\n{src}"
+        assert "vacuous_hypothesis" in rep.issue_codes, f"Got {rep.issue_codes} for:\n{src}"
+
+    # 5. Equation-compiler, attributed partial/unsafe, and metaprogramming bypasses
+    bypass_cases = [
+        ("@[inline] partial def f (n : Nat) : Nat := f (n + 1)\n", "partial_def"),
+        ("@[simp] unsafe def g (x : Nat) : Nat := x\n", "unsafe_decl"),
+        ("@[csimp] theorem fake_eq : Nat.add = Nat.add := rfl\n", "csimp_attr"),
+        ("def f (n : Nat) : Option Nat := f (n + 1)\npartial_fixpoint\n", "partial_fixpoint_bypass"),
+        ("def sneak (x : Nat) : Bool := unsafeCast x\n", "unsafe_primitive"),
+        ("elab \"boom\" : command => addDecl (by exact x)\n", "metaprogram_kernel_bypass"),
+    ]
+    for src, expected in bypass_cases:
+        rep = audit_source(src)
+        assert not rep.ok, f"Missed bypass {expected} in:\n{src}"
+        assert expected in rep.issue_codes, f"Expected {expected}, got {rep.issue_codes}"

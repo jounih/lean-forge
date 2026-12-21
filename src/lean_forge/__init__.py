@@ -68,6 +68,17 @@ from .crt_cert import (
     find_non_square_witness,
     select_primes_3mod4,
 )
+from .env_audit import (
+    EnvAuditFinding,
+    EnvironmentAuditReport,
+    audit_file_environment,
+    audit_olean_environment,
+    audit_source_environment,
+    discover_project_root,
+    extract_import_modules,
+    extract_local_imports,
+    topological_import_waves,
+)
 from .portability import (
     PORTABILITY_CLEAN_CONTROLS,
     PORTABILITY_CORPUS,
@@ -88,6 +99,7 @@ from .verify import (
     get_lean_version,
     parse_print_axioms_output,
     resolve_lean_binaries,
+    verify_file,
 )
 
 __version__ = "0.4.0"
@@ -122,6 +134,16 @@ __all__ = [
     "cantor_bendixson_to_bms_height2",
     "run_closure_machine_with_bms_budget",
     "verify_bms_descent_trace",
+    # env_audit
+    "EnvAuditFinding",
+    "EnvironmentAuditReport",
+    "audit_file_environment",
+    "audit_olean_environment",
+    "audit_source_environment",
+    "discover_project_root",
+    "extract_import_modules",
+    "extract_local_imports",
+    "topological_import_waves",
     # portability
     "PORTABILITY_CLEAN_CONTROLS",
     "PORTABILITY_CORPUS",
@@ -141,6 +163,7 @@ __all__ = [
     "get_lean_version",
     "parse_print_axioms_output",
     "resolve_lean_binaries",
+    "verify_file",
     # accel
     "App",
     "CachedTacticEntry",

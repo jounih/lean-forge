@@ -37,11 +37,20 @@ from .audit import (
     sha256_text,
     strip_lean_comments_and_strings,
 )
+from .env_audit import (
+    EnvironmentAuditReport,
+    audit_olean_environment,
+    discover_project_root,
+    extract_local_imports,
+    path_to_module_name,
+    topological_import_waves,
+)
 
 _FORBIDDEN_AXIOM_SUBSTRINGS: Tuple[str, ...] = (
     "sorryAx",
     "ofReduceBool",
     "trustCompiler",
+    "._native.",
 )
 
 
@@ -95,8 +104,9 @@ def _extract_qualified_public_theorems(source: str) -> List[str]:
     sec_open_re = re.compile(r"^\s*section(?:\s+([A-Za-z_][A-Za-z0-9_'.]*))?\s*$")
     end_re = re.compile(r"^\s*end(?:\s+([A-Za-z_][A-Za-z0-9_'.]*))?\s*$")
     thm_re = re.compile(
-        r"^\s*(?P<mods>(?:(?:private|protected|noncomputable|unsafe|partial|scoped|local)\s+)*)"
-        r"(?:theorem|lemma)\s+(?P<name>[A-Za-z_][A-Za-z0-9_'.]*)"
+        r"(?:^|\s)(?:@\[[^\]]*\]\s*)*"
+        r"(?P<mods>(?:(?:private|protected|noncomputable|unsafe|partial|scoped|local)\s+)*)"
+        r"(?:theorem|lemma)\s+(?P<name>«[^»]+»|[^\W\d][\w'.]*)"
     )
 
     for line in code.splitlines():
@@ -135,8 +145,7 @@ def _extract_qualified_public_theorems(source: str) -> List[str]:
                     else:
                         break
             continue
-        m_thm = thm_re.match(line)
-        if m_thm:
+        for m_thm in thm_re.finditer(line):
             mods = m_thm.group("mods").split()
             if "private" in mods:
                 continue
@@ -230,6 +239,9 @@ class VerifyResult:
     errors: Tuple[str, ...] = ()
     source_path: Optional[str] = None
     lean_called: bool = True
+    passed_env_audit: Optional[bool] = None
+    env_audit_ms: float = 0.0
+    env_audit: Optional[EnvironmentAuditReport] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -238,9 +250,11 @@ class VerifyResult:
             "passed_lean": self.passed_lean,
             "passed_leanchecker": self.passed_leanchecker,
             "passed_axioms": self.passed_axioms,
+            "passed_env_audit": self.passed_env_audit,
             "lean_compile_ms": round(self.lean_compile_ms, 2),
             "leanchecker_ms": round(self.leanchecker_ms, 2),
             "axiom_check_ms": round(self.axiom_check_ms, 2),
+            "env_audit_ms": round(self.env_audit_ms, 2),
             "total_ms": round(self.total_ms, 2),
             "lean_version": self.lean_version,
             "sha256": self.sha256,
@@ -249,6 +263,7 @@ class VerifyResult:
             "errors": list(self.errors),
             "audit": self.audit.to_dict(),
             "axioms": self.axioms.to_dict() if self.axioms is not None else None,
+            "env_audit": self.env_audit.to_dict() if self.env_audit is not None else None,
         }
 
 
@@ -289,16 +304,27 @@ class LeanVerifier:
         strict_warnings: bool = True,
         run_leanchecker: bool = True,
         leanchecker_fresh: bool = True,
+        fresh_checker: Optional[bool] = None,
+        allow_missing_leanchecker: bool = False,
         check_axioms: bool = True,
+        check_environment: bool = True,
+        allow_degraded_env_audit: bool = False,
         require_clean_audit: bool = True,
-        timeout_s: float = 60.0,
+        timeout_s: float = 120.0,
         extra_lean_path: Optional[Sequence[str | Path]] = None,
     ) -> None:
         self.lean_bin, self.leanchecker_bin = resolve_lean_binaries(lean_bin, leanchecker_bin)
         self.strict_warnings = bool(strict_warnings)
-        self.run_leanchecker = bool(run_leanchecker)
-        self.leanchecker_fresh = bool(leanchecker_fresh)
+        if fresh_checker is not None:
+            self.leanchecker_fresh = bool(fresh_checker)
+            self.run_leanchecker = True if fresh_checker else bool(run_leanchecker)
+        else:
+            self.run_leanchecker = bool(run_leanchecker)
+            self.leanchecker_fresh = bool(leanchecker_fresh)
+        self.allow_missing_leanchecker = bool(allow_missing_leanchecker)
         self.check_axioms = bool(check_axioms)
+        self.check_environment = bool(check_environment)
+        self.allow_degraded_env_audit = bool(allow_degraded_env_audit)
         self.require_clean_audit = bool(require_clean_audit)
         self.timeout_s = float(timeout_s)
         self.extra_lean_path = tuple(str(Path(p)) for p in (extra_lean_path or ()))
@@ -318,9 +344,9 @@ class LeanVerifier:
     def has_leanchecker(self) -> bool:
         return self.leanchecker_bin is not None
 
-    def _build_env(self, temp_dir: Path) -> Dict[str, str]:
+    def _build_env(self, *lead_dirs: Path) -> Dict[str, str]:
         env = dict(os.environ)
-        parts = [str(temp_dir), *self.extra_lean_path]
+        parts = [str(d) for d in lead_dirs] + list(self.extra_lean_path)
         if env.get("LEAN_PATH"):
             parts.append(env["LEAN_PATH"])
         env["LEAN_PATH"] = os.pathsep.join(parts)
@@ -332,6 +358,7 @@ class LeanVerifier:
         theorem_names: Sequence[str],
         *,
         timeout_s: float,
+        extra_dirs: Sequence[Path] = (),
     ) -> AxiomReport:
         if not self.lean_bin or not theorem_names:
             return AxiomReport(ran=False, ok=True, axioms_by_theorem={}, nonstandard=())
@@ -343,7 +370,7 @@ class LeanVerifier:
             td_path = Path(td)
             f_path = td_path / "AxiomCheck.lean"
             f_path.write_text(probe_src, encoding="utf-8")
-            env = self._build_env(td_path)
+            env = self._build_env(td_path, *extra_dirs)
             proc = _run_cmd(
                 [self.lean_bin, "-R", str(td_path), str(f_path)],
                 cwd=str(td_path),
@@ -369,6 +396,159 @@ class LeanVerifier:
             elapsed_ms=elapsed_ms,
         )
 
+    def _run_post_compile_checks(
+        self,
+        *,
+        module_name: str,
+        source: str,
+        build_dir: Path,
+        env: Dict[str, str],
+        theorem_names: Optional[Sequence[str]],
+        use_chk: bool,
+        use_fresh: bool,
+        allow_missing_chk: bool,
+        use_ax: bool,
+        use_env_audit: bool,
+        allow_degraded_env: bool,
+        use_timeout: float,
+        errors: List[str],
+    ) -> Tuple[Optional[bool], float, Optional[AxiomReport], Optional[bool], float, Optional[EnvironmentAuditReport], Optional[bool], float, str, str]:
+        """Run ``leanchecker``, Lean ``Environment`` walker, and axiom verification on a compiled ``.olean``."""
+        chk_ms = 0.0
+        passed_chk: Optional[bool] = None
+        extra_stdout: List[str] = []
+        extra_stderr: List[str] = []
+
+        if use_chk:
+            if self.leanchecker_bin is None:
+                if allow_missing_chk:
+                    passed_chk = None
+                else:
+                    passed_chk = False
+                    flag = " --fresh" if use_fresh else ""
+                    errors.append(
+                        f"leanchecker{flag} binary not found on PATH or ~/.elan/bin "
+                        "(fail-closed; pass run_leanchecker=False or allow_missing_leanchecker=True to opt out)"
+                    )
+            else:
+                t_chk = time.perf_counter()
+                chk_cmd = [self.leanchecker_bin]
+                if use_fresh:
+                    chk_cmd.append("--fresh")
+                chk_cmd.append(module_name)
+                p_chk = _run_cmd(
+                    chk_cmd,
+                    cwd=str(build_dir),
+                    env=env,
+                    timeout_s=use_timeout,
+                )
+                chk_ms = (time.perf_counter() - t_chk) * 1e3
+                passed_chk = p_chk.returncode == 0
+                if p_chk.stdout:
+                    extra_stdout.append(p_chk.stdout)
+                if p_chk.stderr:
+                    extra_stderr.append(p_chk.stderr)
+                if not passed_chk:
+                    flag = " --fresh" if use_fresh else ""
+                    errors.append(
+                        f"leanchecker{flag} failed (rc={p_chk.returncode}): "
+                        f"{(p_chk.stderr or p_chk.stdout).strip()[:400]}"
+                    )
+
+        env_report: Optional[EnvironmentAuditReport] = None
+        passed_env: Optional[bool] = None
+        env_ms = 0.0
+        lean_paths = [build_dir, *(Path(p) for p in self.extra_lean_path)]
+        if use_env_audit:
+            env_report = audit_olean_environment(
+                module_name,
+                lean_paths,
+                theorem_names=theorem_names,
+                lean_bin=self.lean_bin or "lean",
+                timeout_s=use_timeout,
+                allow_degraded=allow_degraded_env,
+            )
+            env_ms = env_report.elapsed_ms
+            passed_env = None if env_report.degraded else env_report.ok
+            if not env_report.ok:
+                if env_report.error:
+                    errors.append(f"environment audit failed: {env_report.error}")
+                for finding in env_report.findings:
+                    errors.append(
+                        f"env_audit[{finding.kind}] {finding.theorem} -> {finding.constant}: {finding.detail}"
+                    )
+
+        ax_report: Optional[AxiomReport] = None
+        passed_ax: Optional[bool] = None
+        ax_ms = 0.0
+        if use_ax:
+            if env_report is not None and env_report.ran:
+                # Derive AxiomReport directly from the authoritative compiled Environment walk
+                by_thm = dict(env_report.axioms_by_theorem)
+                nonstd_grouped: Dict[str, List[str]] = {}
+                for finding in env_report.findings:
+                    if finding.kind in ("sorry_axiom", "compiler_trust_axiom", "nonstandard_axiom"):
+                        nonstd_grouped.setdefault(finding.theorem, [])
+                        if finding.constant not in nonstd_grouped[finding.theorem]:
+                            nonstd_grouped[finding.theorem].append(finding.constant)
+                nonstd_list = [
+                    {"theorem": thm, "axioms": axs} for thm, axs in nonstd_grouped.items()
+                ]
+                missing_thms = list(env_report.missing_theorems)
+                if theorem_names:
+                    for req in theorem_names:
+                        if req not in by_thm and not any(k.endswith(f".{req}") for k in by_thm):
+                            if req not in missing_thms:
+                                missing_thms.append(req)
+                ax_ok = (len(nonstd_list) == 0) and (len(missing_thms) == 0)
+                ax_report = AxiomReport(
+                    ran=True,
+                    ok=ax_ok,
+                    axioms_by_theorem=by_thm,
+                    nonstandard=tuple(nonstd_list),
+                    missing_theorems=tuple(missing_thms),
+                    elapsed_ms=env_report.elapsed_ms,
+                )
+                ax_ms = env_report.elapsed_ms
+                passed_ax = ax_ok
+                if not ax_ok:
+                    if nonstd_list:
+                        errors.append(f"nonstandard axioms detected: {tuple(nonstd_list)}")
+                    if missing_thms:
+                        errors.append(f"axioms not reported for: {tuple(missing_thms)}")
+            else:
+                target_thms = list(theorem_names) if theorem_names else _extract_qualified_public_theorems(source)
+                if target_thms:
+                    ax_report = self._run_axiom_check(
+                        source,
+                        target_thms,
+                        timeout_s=use_timeout,
+                        extra_dirs=(build_dir,),
+                    )
+                    ax_ms = ax_report.elapsed_ms
+                    passed_ax = ax_report.ok
+                    if not ax_report.ok:
+                        if ax_report.nonstandard:
+                            errors.append(f"nonstandard axioms detected: {ax_report.nonstandard}")
+                        if ax_report.missing_theorems:
+                            errors.append(f"axioms not reported for: {ax_report.missing_theorems}")
+                else:
+                    ax_report = AxiomReport(ran=False, ok=True, axioms_by_theorem={}, nonstandard=())
+                    passed_ax = True
+
+        return (
+            passed_chk,
+            chk_ms,
+            ax_report,
+            passed_ax,
+            ax_ms,
+            env_report,
+            passed_env,
+            env_ms,
+            "\n".join(extra_stdout),
+            "\n".join(extra_stderr),
+        )
+
     def verify_source(
         self,
         source: str,
@@ -378,16 +558,36 @@ class LeanVerifier:
         module_name: str = "LeanForgeModule",
         strict_warnings: Optional[bool] = None,
         run_leanchecker: Optional[bool] = None,
+        fresh_checker: Optional[bool] = None,
+        allow_missing_leanchecker: Optional[bool] = None,
         check_axioms: Optional[bool] = None,
+        check_environment: Optional[bool] = None,
+        allow_degraded_env_audit: Optional[bool] = None,
         audit_first: bool = True,
         timeout_s: Optional[float] = None,
         source_path: Optional[str] = None,
     ) -> VerifyResult:
-        """Audit, compile, replay with ``leanchecker --fresh``, and check axioms for Lean 4 source."""
+        """Audit, compile, replay with ``leanchecker --fresh``, walk compiled ``Environment``, and check axioms."""
         t_start = time.perf_counter()
         use_strict = self.strict_warnings if strict_warnings is None else bool(strict_warnings)
-        use_chk = self.run_leanchecker if run_leanchecker is None else bool(run_leanchecker)
+        if fresh_checker is not None:
+            use_fresh = bool(fresh_checker)
+            use_chk = True if fresh_checker else (self.run_leanchecker if run_leanchecker is None else bool(run_leanchecker))
+        else:
+            use_chk = self.run_leanchecker if run_leanchecker is None else bool(run_leanchecker)
+            use_fresh = self.leanchecker_fresh
+        allow_missing_chk = (
+            self.allow_missing_leanchecker
+            if allow_missing_leanchecker is None
+            else bool(allow_missing_leanchecker)
+        )
         use_ax = self.check_axioms if check_axioms is None else bool(check_axioms)
+        use_env_audit = self.check_environment if check_environment is None else bool(check_environment)
+        allow_degraded_env = (
+            self.allow_degraded_env_audit
+            if allow_degraded_env_audit is None
+            else bool(allow_degraded_env_audit)
+        )
         use_timeout = self.timeout_s if timeout_s is None else float(timeout_s)
 
         digest = sha256_text(source)
@@ -444,6 +644,15 @@ class LeanVerifier:
             safe_mod = f"M_{safe_mod}"
 
         errors: List[str] = []
+        passed_chk: Optional[bool] = None
+        chk_ms = 0.0
+        ax_report: Optional[AxiomReport] = None
+        passed_ax: Optional[bool] = None
+        ax_ms = 0.0
+        env_report: Optional[EnvironmentAuditReport] = None
+        passed_env: Optional[bool] = None
+        env_ms = 0.0
+
         with tempfile.TemporaryDirectory(prefix="lean_forge_verify_") as td:
             td_path = Path(td)
             lean_file = td_path / f"{safe_mod}.lean"
@@ -464,59 +673,43 @@ class LeanVerifier:
             if not passed_lean:
                 msg = (stderr_all or stdout_all).strip() or f"lean exited with code {p_lean.returncode}"
                 errors.append(msg)
-
-            chk_ms = 0.0
-            passed_chk: Optional[bool] = None
-            if passed_lean and use_chk:
-                if self.leanchecker_bin is None:
-                    passed_chk = None
-                else:
-                    t_chk = time.perf_counter()
-                    chk_cmd = [self.leanchecker_bin]
-                    if self.leanchecker_fresh:
-                        chk_cmd.append("--fresh")
-                    chk_cmd.append(safe_mod)
-                    p_chk = _run_cmd(
-                        chk_cmd,
-                        cwd=str(td_path),
-                        env=env,
-                        timeout_s=use_timeout,
-                    )
-                    chk_ms = (time.perf_counter() - t_chk) * 1e3
-                    passed_chk = p_chk.returncode == 0
-                    if p_chk.stdout:
-                        stdout_all = (stdout_all + "\n" + p_chk.stdout).strip()
-                    if p_chk.stderr:
-                        stderr_all = (stderr_all + "\n" + p_chk.stderr).strip()
-                    if not passed_chk:
-                        flag = " --fresh" if self.leanchecker_fresh else ""
-                        errors.append(
-                            f"leanchecker{flag} failed (rc={p_chk.returncode}): "
-                            f"{(p_chk.stderr or p_chk.stdout).strip()[:400]}"
-                        )
-
-        ax_report: Optional[AxiomReport] = None
-        passed_ax: Optional[bool] = None
-        ax_ms = 0.0
-        if passed_lean and use_ax:
-            target_thms = list(theorem_names) if theorem_names else _extract_qualified_public_theorems(source)
-            if target_thms:
-                ax_report = self._run_axiom_check(source, target_thms, timeout_s=use_timeout)
-                ax_ms = ax_report.elapsed_ms
-                passed_ax = ax_report.ok
-                if not ax_report.ok:
-                    if ax_report.nonstandard:
-                        errors.append(f"nonstandard axioms detected: {ax_report.nonstandard}")
-                    if ax_report.missing_theorems:
-                        errors.append(f"axioms not reported for: {ax_report.missing_theorems}")
             else:
-                ax_report = AxiomReport(ran=False, ok=True, axioms_by_theorem={}, nonstandard=())
-                passed_ax = True
+                (
+                    passed_chk,
+                    chk_ms,
+                    ax_report,
+                    passed_ax,
+                    ax_ms,
+                    env_report,
+                    passed_env,
+                    env_ms,
+                    out_extra,
+                    err_extra,
+                ) = self._run_post_compile_checks(
+                    module_name=safe_mod,
+                    source=source,
+                    build_dir=td_path,
+                    env=env,
+                    theorem_names=theorem_names,
+                    use_chk=use_chk,
+                    use_fresh=use_fresh,
+                    allow_missing_chk=allow_missing_chk,
+                    use_ax=use_ax,
+                    use_env_audit=use_env_audit,
+                    allow_degraded_env=allow_degraded_env,
+                    use_timeout=use_timeout,
+                    errors=errors,
+                )
+                if out_extra:
+                    stdout_all = (stdout_all + "\n" + out_extra).strip()
+                if err_extra:
+                    stderr_all = (stderr_all + "\n" + err_extra).strip()
 
         ok = (
-            passed_audit
+            (passed_audit if audit_first else True)
             and passed_lean
             and (passed_chk is not False)
+            and (passed_env is not False)
             and (passed_ax is not False)
         )
         return VerifyResult(
@@ -538,6 +731,9 @@ class LeanVerifier:
             errors=tuple(errors),
             source_path=source_path,
             lean_called=True,
+            passed_env_audit=passed_env,
+            env_audit_ms=env_ms,
+            env_audit=env_report,
         )
 
     def verify_file(
@@ -548,25 +744,297 @@ class LeanVerifier:
         expected_signatures: Optional[Sequence[str]] = None,
         strict_warnings: Optional[bool] = None,
         run_leanchecker: Optional[bool] = None,
+        fresh_checker: Optional[bool] = None,
+        allow_missing_leanchecker: Optional[bool] = None,
         check_axioms: Optional[bool] = None,
+        check_environment: Optional[bool] = None,
+        allow_degraded_env_audit: Optional[bool] = None,
         audit_first: bool = True,
         timeout_s: Optional[float] = None,
+        project_root: Optional[str | Path] = None,
+        build_dir: Optional[str | Path] = None,
+        precompiled_deps: bool = False,
     ) -> VerifyResult:
-        """Read and verify a ``.lean`` file from disk."""
-        p = Path(path)
+        """Read and verify a ``.lean`` file from disk, resolving multi-file local imports via ``LEAN_PATH``."""
+        t_start = time.perf_counter()
+        p = Path(path).resolve()
         src = p.read_text(encoding="utf-8")
-        return self.verify_source(
-            src,
-            theorem_names=theorem_names,
-            expected_signatures=expected_signatures,
-            module_name=p.stem,
-            strict_warnings=strict_warnings,
-            run_leanchecker=run_leanchecker,
-            check_axioms=check_axioms,
-            audit_first=audit_first,
-            timeout_s=timeout_s,
-            source_path=str(p),
+        root = Path(project_root).resolve() if project_root is not None else discover_project_root(p)
+        local_imports = extract_local_imports(p, root)
+
+        # Single standalone file with no local imports and no external shared build_dir: fast path
+        if build_dir is None and not local_imports:
+            return self.verify_source(
+                src,
+                theorem_names=theorem_names,
+                expected_signatures=expected_signatures,
+                module_name=p.stem,
+                strict_warnings=strict_warnings,
+                run_leanchecker=run_leanchecker,
+                fresh_checker=fresh_checker,
+                allow_missing_leanchecker=allow_missing_leanchecker,
+                check_axioms=check_axioms,
+                check_environment=check_environment,
+                allow_degraded_env_audit=allow_degraded_env_audit,
+                audit_first=audit_first,
+                timeout_s=timeout_s,
+                source_path=str(path),
+            )
+
+        use_strict = self.strict_warnings if strict_warnings is None else bool(strict_warnings)
+        if fresh_checker is not None:
+            use_fresh = bool(fresh_checker)
+            use_chk = True if fresh_checker else (self.run_leanchecker if run_leanchecker is None else bool(run_leanchecker))
+        else:
+            use_chk = self.run_leanchecker if run_leanchecker is None else bool(run_leanchecker)
+            use_fresh = self.leanchecker_fresh
+        allow_missing_chk = (
+            self.allow_missing_leanchecker
+            if allow_missing_leanchecker is None
+            else bool(allow_missing_leanchecker)
         )
+        use_ax = self.check_axioms if check_axioms is None else bool(check_axioms)
+        use_env_audit = self.check_environment if check_environment is None else bool(check_environment)
+        allow_degraded_env = (
+            self.allow_degraded_env_audit
+            if allow_degraded_env_audit is None
+            else bool(allow_degraded_env_audit)
+        )
+        use_timeout = self.timeout_s if timeout_s is None else float(timeout_s)
+
+        digest = sha256_text(src)
+        audit_rep = audit_source(
+            src,
+            expected_theorems=theorem_names,
+            expected_signatures=expected_signatures,
+            source_path=str(path),
+        )
+        passed_audit = audit_rep.clean if self.require_clean_audit else audit_rep.ok
+        if audit_first and not passed_audit:
+            errs = tuple(f"{i.code}: {i.message}" for i in audit_rep.issues if i.severity in ("critical", "warning"))
+            return VerifyResult(
+                ok=False,
+                passed_audit=False,
+                passed_lean=False,
+                passed_leanchecker=None,
+                passed_axioms=None,
+                lean_compile_ms=0.0,
+                leanchecker_ms=0.0,
+                axiom_check_ms=0.0,
+                total_ms=(time.perf_counter() - t_start) * 1e3,
+                lean_version=self.lean_version,
+                sha256=digest,
+                audit=audit_rep,
+                axioms=None,
+                errors=errs,
+                source_path=str(path),
+                lean_called=False,
+            )
+
+        if not self.lean_bin:
+            return VerifyResult(
+                ok=False,
+                passed_audit=passed_audit,
+                passed_lean=False,
+                passed_leanchecker=None,
+                passed_axioms=None,
+                lean_compile_ms=0.0,
+                leanchecker_ms=0.0,
+                axiom_check_ms=0.0,
+                total_ms=(time.perf_counter() - t_start) * 1e3,
+                lean_version="unavailable",
+                sha256=digest,
+                audit=audit_rep,
+                axioms=None,
+                errors=("lean binary not found on PATH or ~/.elan/bin",),
+                source_path=str(path),
+                lean_called=False,
+            )
+
+        mod_name = path_to_module_name(p, root)
+        errors: List[str] = []
+        passed_lean = False
+        lean_ms = 0.0
+        passed_chk: Optional[bool] = None
+        chk_ms = 0.0
+        ax_report: Optional[AxiomReport] = None
+        passed_ax: Optional[bool] = None
+        ax_ms = 0.0
+        env_report: Optional[EnvironmentAuditReport] = None
+        passed_env: Optional[bool] = None
+        env_ms = 0.0
+        stdout_all = ""
+        stderr_all = ""
+
+        def _run_in_build_dir(bld_path: Path) -> None:
+            nonlocal passed_lean, lean_ms, passed_chk, chk_ms
+            nonlocal ax_report, passed_ax, ax_ms, env_report, passed_env, env_ms
+            nonlocal stdout_all, stderr_all
+
+            env = self._build_env(bld_path)
+
+            # Compile transitive local dependencies into bld_path unless already compiled by caller
+            if not precompiled_deps and local_imports:
+                try:
+                    waves, _ = topological_import_waves([p], root)
+                except ValueError as exc:
+                    errors.append(str(exc))
+                    return
+                for wave in waves:
+                    for dep in wave:
+                        if dep == p:
+                            continue
+                        rel_olean = dep.relative_to(root).with_suffix(".olean")
+                        dep_olean = bld_path / rel_olean
+                        dep_olean.parent.mkdir(parents=True, exist_ok=True)
+                        dep_cmd = [self.lean_bin]
+                        if use_strict:
+                            dep_cmd.append("-DwarningAsError=true")
+                        dep_cmd.extend(["-R", str(root), "-o", str(dep_olean), str(dep)])
+                        p_dep = _run_cmd(dep_cmd, cwd=str(root), env=env, timeout_s=use_timeout)
+                        if p_dep.returncode != 0:
+                            dep_err = (p_dep.stderr or p_dep.stdout).strip() or f"rc={p_dep.returncode}"
+                            errors.append(f"failed compiling local import {dep.relative_to(root).as_posix()}: {dep_err[:400]}")
+                            return
+
+            target_olean = bld_path / p.relative_to(root).with_suffix(".olean")
+            target_olean.parent.mkdir(parents=True, exist_ok=True)
+            t_lean = time.perf_counter()
+            cmd = [self.lean_bin]
+            if use_strict:
+                cmd.append("-DwarningAsError=true")
+            cmd.extend(["-R", str(root), "-o", str(target_olean), str(p)])
+            p_lean = _run_cmd(cmd, cwd=str(root), env=env, timeout_s=use_timeout)
+            lean_ms = (time.perf_counter() - t_lean) * 1e3
+            passed_lean = p_lean.returncode == 0
+            stdout_all = p_lean.stdout or ""
+            stderr_all = p_lean.stderr or ""
+            if not passed_lean:
+                msg = (stderr_all or stdout_all).strip() or f"lean exited with code {p_lean.returncode}"
+                errors.append(msg)
+                return
+
+            (
+                passed_chk,
+                chk_ms,
+                ax_report,
+                passed_ax,
+                ax_ms,
+                env_report,
+                passed_env,
+                env_ms,
+                out_extra,
+                err_extra,
+            ) = self._run_post_compile_checks(
+                module_name=mod_name,
+                source=src,
+                build_dir=bld_path,
+                env=env,
+                theorem_names=theorem_names,
+                use_chk=use_chk,
+                use_fresh=use_fresh,
+                allow_missing_chk=allow_missing_chk,
+                use_ax=use_ax,
+                use_env_audit=use_env_audit,
+                allow_degraded_env=allow_degraded_env,
+                use_timeout=use_timeout,
+                errors=errors,
+            )
+            if out_extra:
+                stdout_all = (stdout_all + "\n" + out_extra).strip()
+            if err_extra:
+                stderr_all = (stderr_all + "\n" + err_extra).strip()
+
+        if build_dir is not None:
+            bld_path = Path(build_dir).resolve()
+            bld_path.mkdir(parents=True, exist_ok=True)
+            _run_in_build_dir(bld_path)
+        else:
+            with tempfile.TemporaryDirectory(prefix="lean_forge_multi_") as bld_td:
+                _run_in_build_dir(Path(bld_td))
+
+        ok = (
+            (passed_audit if audit_first else True)
+            and passed_lean
+            and (passed_chk is not False)
+            and (passed_env is not False)
+            and (passed_ax is not False)
+        )
+        return VerifyResult(
+            ok=ok,
+            passed_audit=passed_audit,
+            passed_lean=passed_lean,
+            passed_leanchecker=passed_chk,
+            passed_axioms=passed_ax,
+            lean_compile_ms=lean_ms,
+            leanchecker_ms=chk_ms,
+            axiom_check_ms=ax_ms,
+            total_ms=(time.perf_counter() - t_start) * 1e3,
+            lean_version=self.lean_version,
+            sha256=digest,
+            audit=audit_rep,
+            axioms=ax_report,
+            stdout=stdout_all.strip(),
+            stderr=stderr_all.strip(),
+            errors=tuple(errors),
+            source_path=str(path),
+            lean_called=True,
+            passed_env_audit=passed_env,
+            env_audit_ms=env_ms,
+            env_audit=env_report,
+        )
+
+
+def verify_file(
+    path: str | Path,
+    *,
+    lean_bin: str = "lean",
+    leanchecker_bin: str = "leanchecker",
+    fresh_checker: bool = True,
+    run_leanchecker: Optional[bool] = None,
+    allow_missing_leanchecker: bool = False,
+    strict_warnings: bool = True,
+    check_axioms: bool = True,
+    check_environment: bool = True,
+    allow_degraded_env_audit: bool = False,
+    require_clean_audit: bool = True,
+    audit_first: bool = True,
+    theorem_names: Optional[Sequence[str]] = None,
+    expected_signatures: Optional[Sequence[str]] = None,
+    project_root: Optional[str | Path] = None,
+    extra_lean_path: Optional[Sequence[str | Path]] = None,
+    timeout_s: float = 120.0,
+) -> VerifyResult:
+    """Verify a ``.lean`` file end-to-end (fail-closed when ``fresh_checker=True`` and ``leanchecker`` is missing)."""
+    verifier = LeanVerifier(
+        lean_bin=lean_bin,
+        leanchecker_bin=leanchecker_bin,
+        strict_warnings=strict_warnings,
+        run_leanchecker=(True if fresh_checker else (True if run_leanchecker is None else run_leanchecker)),
+        leanchecker_fresh=fresh_checker,
+        allow_missing_leanchecker=allow_missing_leanchecker,
+        check_axioms=check_axioms,
+        check_environment=check_environment,
+        allow_degraded_env_audit=allow_degraded_env_audit,
+        require_clean_audit=require_clean_audit,
+        timeout_s=timeout_s,
+        extra_lean_path=extra_lean_path,
+    )
+    return verifier.verify_file(
+        path,
+        theorem_names=theorem_names,
+        expected_signatures=expected_signatures,
+        strict_warnings=strict_warnings,
+        run_leanchecker=run_leanchecker,
+        fresh_checker=fresh_checker,
+        allow_missing_leanchecker=allow_missing_leanchecker,
+        check_axioms=check_axioms,
+        check_environment=check_environment,
+        allow_degraded_env_audit=allow_degraded_env_audit,
+        audit_first=audit_first,
+        timeout_s=timeout_s,
+        project_root=project_root,
+    )
 
 
 class ParallelLeanPool:
@@ -1089,4 +1557,5 @@ __all__ = [
     "get_lean_version",
     "parse_print_axioms_output",
     "resolve_lean_binaries",
+    "verify_file",
 ]

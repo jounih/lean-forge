@@ -69,9 +69,10 @@ _BENIGN_FALSE_OPTIONS: frozenset[str] = frozenset({
 })
 
 _DECL_START_RE = re.compile(
-    r"(?m)^(?P<indent>[ \t]*)(?P<mods>(?:(?:private|protected|noncomputable|unsafe|partial|scoped|local)\s+)*)"
+    r"(?m)^(?P<indent>[ \t]*)(?:@\[[^\]]*\]\s*)*"
+    r"(?P<mods>(?:(?:private|protected|noncomputable|unsafe|partial|scoped|local)\s+)*)"
     r"(?P<kw>theorem|lemma|def|abbrev|opaque|axiom|structure|class|inductive)\s+"
-    r"(?P<name>[A-Za-z_][A-Za-z0-9_'.]*)"
+    r"(?P<name>«[^»]+»|[^\W\d][\w'.]*)"
 )
 
 _HARD_CHEAT_RULES: Tuple[Tuple[str, str, re.Pattern[str], str], ...] = (
@@ -99,7 +100,7 @@ _HARD_CHEAT_RULES: Tuple[Tuple[str, str, re.Pattern[str], str], ...] = (
     (
         "custom_axiom",
         "critical",
-        re.compile(r"(?m)^\s*(?:(?:private|protected|noncomputable|unsafe|local|scoped)\s+)*axiom\b"),
+        re.compile(r"(?:^|[\s;])axiom(?:\s|«)"),
         "Found custom `axiom` declaration.",
     ),
     (
@@ -115,25 +116,48 @@ _HARD_CHEAT_RULES: Tuple[Tuple[str, str, re.Pattern[str], str], ...] = (
         "Found `@[implemented_by]` kernel/runtime divergence attribute.",
     ),
     (
+        "csimp_attr",
+        "critical",
+        re.compile(r"(?:@\[[^\]]*\bcsimp\b[^\]]*\]|\battribute\s+\[[^\]]*\bcsimp\b[^\]]*\])"),
+        "Found `@[csimp]` compiler rewrite attribute (runtime/kernel divergence risk).",
+    ),
+    (
         "unsafe_decl",
         "critical",
         re.compile(
-            r"(?m)^\s*(?:(?:private|protected|noncomputable|scoped|local)\s+)*unsafe\s+"
-            r"(?:def|theorem|lemma|instance|opaque|axiom|inductive|structure|class)\b"
+            r"(?m)^\s*(?:@\[[^\]]*\]\s*)*(?:(?:private|protected|noncomputable|scoped|local)\s+)*unsafe\s+"
+            r"(?:def|theorem|lemma|instance|opaque|axiom|inductive|structure|class|abbrev|mutual)\b"
         ),
         "Found `unsafe` declaration.",
     ),
     (
         "partial_theorem",
         "critical",
-        re.compile(r"(?m)^\s*(?:(?:private|protected|noncomputable)\s+)*partial\s+(?:theorem|lemma)\b"),
+        re.compile(
+            r"(?m)^\s*(?:@\[[^\]]*\]\s*)*(?:(?:private|protected|noncomputable|scoped|local)\s+)*"
+            r"partial\s+(?:theorem|lemma)\b"
+        ),
         "Found `partial theorem/lemma` (unsound non-terminating proof).",
+    ),
+    (
+        "unsafe_primitive",
+        "critical",
+        re.compile(r"\b(?:unsafeCast|lcProof|unsafeIO|unsafeBaseIO)\b"),
+        "Found low-level unsafe/erasure escape primitive (`unsafeCast`/`lcProof`/`unsafeIO`).",
+    ),
+    (
+        "metaprogram_kernel_bypass",
+        "critical",
+        re.compile(r"\b(?:addDecl|addAndCompile|mkSorry|setEnv|modifyEnv)\b"),
+        "Found metaprogramming Environment/kernel manipulation call (`addDecl`/`mkSorry`/`setEnv`).",
     ),
 )
 
 _PARTIAL_DEF_RE = re.compile(
-    r"(?m)^\s*(?:(?:private|protected|noncomputable)\s+)*partial\s+def\b"
+    r"(?m)^\s*(?:@\[[^\]]*\]\s*)*(?:(?:private|protected|noncomputable|scoped|local)\s+)*"
+    r"partial\s+(?:def|instance|abbrev|opaque|mutual)\b"
 )
+_PARTIAL_FIXPOINT_RE = re.compile(r"\bpartial_fixpoint\b")
 _SET_OPTION_FALSE_RE = re.compile(
     r"\bset_option\s+([A-Za-z_][A-Za-z0-9_.]*)\s+false\b"
 )
@@ -299,6 +323,54 @@ def strip_lean_comments_and_strings(source: str) -> Tuple[str, List[Dict[str, An
                 while i < n and source[i] != "\n":
                     out.append(" ")
                     i += 1
+            elif ch == "r" and i + 1 < n and source[i + 1] in ("#", '"'):
+                # Lean 4 raw string literal: r#"..."# (with k >= 0 hashes)
+                j = i + 1
+                while j < n and source[j] == "#":
+                    j += 1
+                if j < n and source[j] == '"':
+                    k_hash = j - (i + 1)
+                    close_delim = '"' + ("#" * k_hash)
+                    out.append(" " * (j - i + 1))
+                    i = j + 1
+                    closed = False
+                    while i < n:
+                        if source.startswith(close_delim, i):
+                            out.append(" " * len(close_delim))
+                            i += len(close_delim)
+                            closed = True
+                            break
+                        if source[i] == "\n":
+                            out.append("\n")
+                            line += 1
+                        else:
+                            out.append(" ")
+                        i += 1
+                    if not closed:
+                        anomalies.append({
+                            "code": "unterminated_string_literal",
+                            "line": line,
+                            "message": "Unterminated raw string literal.",
+                        })
+                else:
+                    out.append(ch)
+                    i += 1
+            elif ch == "'" and (
+                (i + 2 < n and source[i + 1] != "'" and source[i + 1] != "\\" and source[i + 1] != "\n" and source[i + 2] == "'")
+                or (i + 3 < n and source[i + 1] == "\\" and source[i + 3] == "'")
+            ):
+                # Lean 4 character literal: 'x' or '\x' (prevents '"' from desyncing string state!)
+                # Note: identifier primes like x' are excluded because they don't match 'x' / '\x'
+                prev_ch = source[i - 1] if i > 0 else " "
+                if prev_ch.isalnum() or prev_ch in ("_", "'"):
+                    out.append(ch)
+                    i += 1
+                elif source[i + 1] == "\\":
+                    out.append("    ")
+                    i += 4
+                else:
+                    out.append("   ")
+                    i += 3
             elif ch == '"':
                 in_string = True
                 string_start_line = line
@@ -489,6 +561,225 @@ def _normalize_atom(s: str) -> str:
     return s
 
 
+def _split_top_level_conjunctions(expr: str) -> List[str]:
+    """Split a hypothesis on top-level `∧` or `/\\` outside brackets."""
+    parts: List[str] = []
+    depth = 0
+    start = 0
+    i = 0
+    n = len(expr)
+    while i < n:
+        ch = expr[i]
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}" and depth > 0:
+            depth -= 1
+        elif depth == 0:
+            if ch == "∧":
+                parts.append(expr[start:i].strip())
+                start = i + 1
+            elif expr[i : i + 2] == "/\\":
+                parts.append(expr[start:i].strip())
+                start = i + 2
+                i += 1
+        i += 1
+    parts.append(expr[start:].strip())
+    return [p for p in parts if p]
+
+
+def _expand_hyps(hyps: Sequence[str]) -> List[str]:
+    expanded: List[str] = []
+    for raw in hyps:
+        norm = _normalize_atom(raw)
+        subs = _split_top_level_conjunctions(norm)
+        if len(subs) > 1:
+            for sub in subs:
+                expanded.extend(_expand_hyps([sub]))
+        elif norm:
+            expanded.append(norm)
+    return expanded
+
+
+def _strip_nat_ascription(expr: str) -> Tuple[str, bool]:
+    """Strip an outer `(e : Nat)` / `(e : ℕ)` ascription and report whether Nat was explicit."""
+    cur = _normalize_atom(expr)
+    m = re.fullmatch(r"(.+?)\s*:\s*(?:Nat|ℕ)", cur)
+    if m:
+        return _normalize_atom(m.group(1)), True
+    return cur, False
+
+
+def _is_nat_expr(expr: str, nat_vars: set[str], *, allow_literal_only: bool = False) -> bool:
+    """Return True if ``expr`` is syntactically a ``Nat`` expression over ``nat_vars``."""
+    cur, explicit_nat = _strip_nat_ascription(expr)
+    if not cur:
+        return False
+    if re.fullmatch(r"\d+", cur):
+        return explicit_nat or allow_literal_only
+    # Reject obvious unary minus literals like `-1`
+    if cur.startswith("-"):
+        return False
+    tokens = re.findall(r"[A-Za-z_][A-Za-z0-9_'.]*|\d+|[^\s]", cur)
+    if not tokens:
+        return False
+    allowed_ops = {"+", "-", "*", "/", "%", "^", "(", ")"}
+    has_nat_evidence = explicit_nat
+    for tok in tokens:
+        if tok in allowed_ops or tok.isdigit():
+            continue
+        if tok in nat_vars:
+            has_nat_evidence = True
+            continue
+        if tok.startswith(("Nat.", "Fin.val")) or tok.endswith((".val", ".length", ".size")):
+            has_nat_evidence = True
+            continue
+        return False
+    return has_nat_evidence
+
+
+def _check_empty_domain_type(ty: str) -> Optional[str]:
+    """Detect uninhabited quantifier domains such as ``Fin 0``, ``Empty``, ``PEmpty``, or ``Fin (1 - 1)``."""
+    norm = _normalize_atom(ty)
+    if norm in ("Empty", "PEmpty", "False", "PLift False", "ULift Empty", "ULift PEmpty"):
+        return f"empty domain type `{norm}`"
+    m_fin = re.fullmatch(r"Fin\s+(.+)", norm)
+    if m_fin:
+        arg = _normalize_atom(m_fin.group(1))
+        if arg == "0":
+            return f"empty domain type `{norm}`"
+        m_sub_lit = re.fullmatch(r"(\d+)\s*-\s*(\d+)", arg)
+        if m_sub_lit and int(m_sub_lit.group(1)) <= int(m_sub_lit.group(2)):
+            return f"empty domain type `{norm}` (Nat subtraction `{arg}` truncates to 0)"
+        m_sub_zero = re.fullmatch(r"0\s*-\s*.+", arg)
+        if m_sub_zero:
+            return f"empty domain type `{norm}` (Nat subtraction `{arg}` truncates to 0)"
+        m_sub_self = re.fullmatch(r"([A-Za-z_][A-Za-z0-9_']*)\s*-\s*\1", arg)
+        if m_sub_self:
+            return f"empty domain type `{norm}` (`{arg}` equals 0)"
+    m_subtype_false = re.fullmatch(r"\{[^/]+//\s*(False|[A-Za-z_][A-Za-z0-9_']*\s*<\s*0)\s*\}", norm)
+    if m_subtype_false:
+        return f"empty subtype domain `{norm}`"
+    return None
+
+
+def _check_dependent_empty_fin(
+    all_binders: Sequence[Tuple[str, str]],
+    arrow_hyps: Sequence[str],
+    expanded_hyps: Sequence[str],
+) -> Optional[str]:
+    """Detect ``Fin n`` combined with a hypothesis forcing ``n = 0`` (e.g. ``n = 0``, ``n < 1``, ``n ≤ 0``)."""
+    fin_vars: set[str] = set()
+    for _, bty in all_binders:
+        m = re.fullmatch(r"Fin\s+([A-Za-z_][A-Za-z0-9_']*)", _normalize_atom(bty))
+        if m:
+            fin_vars.add(m.group(1))
+    for ah in arrow_hyps:
+        m = re.fullmatch(r"Fin\s+([A-Za-z_][A-Za-z0-9_']*)", _normalize_atom(ah))
+        if m:
+            fin_vars.add(m.group(1))
+    if not fin_vars:
+        return None
+    for h in expanded_hyps:
+        for fv in fin_vars:
+            efv = re.escape(fv)
+            if re.fullmatch(
+                rf"(?:{efv}\s*=\s*0|0\s*=\s*{efv}|{efv}\s*(?:≤|<=)\s*0|0\s*(?:≥|>=)\s*{efv}|{efv}\s*<\s*1|1\s*>\s*{efv})",
+                h,
+            ):
+                return f"dependent empty domain `Fin {fv}` with hypothesis `{h}`"
+    return None
+
+
+def _check_nat_vacuity(
+    expanded_hyps: Sequence[str],
+    conclusion: str,
+    nat_vars: set[str],
+    has_signed_type: bool,
+) -> Optional[str]:
+    """Detect classic Lean ``Nat`` subtraction and ``< 0`` spec-vacuity traps."""
+    for h in expanded_hyps:
+        # 1. Impossible `< 0` or `0 >` on a Nat expression (including `a - b < 0`!)
+        m_lt0 = re.fullmatch(r"(.+?)\s*<\s*0", h)
+        m_0gt = re.fullmatch(r"0\s*>\s*(.+)", h)
+        if m_lt0 or m_0gt:
+            lhs = (m_lt0.group(1) if m_lt0 else m_0gt.group(1)).strip()
+            if _is_nat_expr(lhs, nat_vars, allow_literal_only=not has_signed_type):
+                return f"impossible Nat hypothesis `{h}` (natural numbers cannot be < 0)"
+
+        # 2. `Nat.succ _ = 0`, `n + k = 0`, `k + n = 0` (k >= 1)
+        if re.fullmatch(r"Nat\.succ\s+.+\s*=\s*0|0\s*=\s*Nat\.succ\s+.+", h):
+            return f"impossible Nat successor equality `{h}`"
+        m_eq0 = re.fullmatch(r"(.+?)\s*=\s*0|0\s*=\s*(.+)", h)
+        if m_eq0:
+            side = _normalize_atom((m_eq0.group(1) or m_eq0.group(2) or "").strip())
+            m_add_r = re.fullmatch(r"(.+?)\s*\+\s*(\d+)", side)
+            m_add_l = re.fullmatch(r"(\d+)\s*\+\s*(.+)", side)
+            if m_add_r and int(m_add_r.group(2)) >= 1 and _is_nat_expr(m_add_r.group(1), nat_vars, allow_literal_only=not has_signed_type):
+                return f"impossible Nat hypothesis `{h}` (sum with positive constant cannot be 0)"
+            if m_add_l and int(m_add_l.group(1)) >= 1 and _is_nat_expr(m_add_l.group(2), nat_vars, allow_literal_only=not has_signed_type):
+                return f"impossible Nat hypothesis `{h}` (sum with positive constant cannot be 0)"
+
+        # 3. Truncated Nat subtraction impossible positive/nonzero hypotheses:
+        #    `0 - n > 0`, `0 < 0 - n`, `0 - n ≠ 0`, `n - n > 0`, `n - (n + k) > 0`, `a - b > a`, `k1 - k2 > 0` (k1 <= k2)
+        m_gt0 = re.fullmatch(r"(.+?)\s*>\s*0|0\s*<\s*(.+)|(.+?)\s*(?:≠|!=)\s*0|0\s*(?:≠|!=)\s*(.+)", h)
+        if m_gt0:
+            expr_s = _normalize_atom(next(g for g in m_gt0.groups() if g is not None))
+            expr_core, explicit_nat = _strip_nat_ascription(expr_s)
+            m_sub = re.fullmatch(r"(.+?)\s*-\s*(.+)", expr_core)
+            if m_sub and (explicit_nat or not has_signed_type):
+                a_s = _normalize_atom(m_sub.group(1))
+                b_s = _normalize_atom(m_sub.group(2))
+                if a_s == "0" and _is_nat_expr(b_s, nat_vars, allow_literal_only=True):
+                    return f"impossible Nat subtraction hypothesis `{h}` (`0 - {b_s}` truncates to 0 in Nat)"
+                if a_s == b_s and _is_nat_expr(a_s, nat_vars, allow_literal_only=True):
+                    return f"impossible Nat subtraction hypothesis `{h}` (`{a_s} - {a_s}` is always 0)"
+                if a_s.isdigit() and b_s.isdigit() and int(a_s) <= int(b_s) and (explicit_nat or bool(nat_vars)):
+                    return f"impossible Nat subtraction hypothesis `{h}` (`{a_s} - {b_s}` truncates to 0 in Nat)"
+                m_b_plus = re.fullmatch(rf"{re.escape(a_s)}\s*\+\s*(.+)|(.+)\s*\+\s*{re.escape(a_s)}", b_s)
+                if m_b_plus and _is_nat_expr(a_s, nat_vars):
+                    other = _normalize_atom(m_b_plus.group(1) or m_b_plus.group(2) or "")
+                    if _is_nat_expr(other, nat_vars, allow_literal_only=True):
+                        return f"impossible Nat subtraction hypothesis `{h}` (`{a_s} - ({b_s})` truncates to 0 in Nat)"
+
+        # 4. `a - b > a` / `a < a - b` or `a + b < a` / `a > a + b` for Nat expressions
+        m_strict = re.fullmatch(r"([^<>≤≥=≠]+?)\s*<\s*([^<>≤≥=≠]+)|([^<>≤≥=≠]+?)\s*>\s*([^<>≤≥=≠]+)", h)
+        if m_strict:
+            if m_strict.group(1) is not None:
+                lo_s, hi_s = _normalize_atom(m_strict.group(1)), _normalize_atom(m_strict.group(2))
+            else:
+                hi_s, lo_s = _normalize_atom(m_strict.group(3)), _normalize_atom(m_strict.group(4))
+            m_hi_sub = re.fullmatch(rf"{re.escape(lo_s)}\s*-\s*(.+)", hi_s)
+            if m_hi_sub and _is_nat_expr(lo_s, nat_vars) and _is_nat_expr(m_hi_sub.group(1), nat_vars, allow_literal_only=True):
+                return f"impossible Nat subtraction order `{h}` (`{lo_s} - b ≤ {lo_s}` always in Nat)"
+            m_lo_add = re.fullmatch(rf"{re.escape(hi_s)}\s*\+\s*(.+)|(.+)\s*\+\s*{re.escape(hi_s)}", lo_s)
+            if m_lo_add and _is_nat_expr(hi_s, nat_vars):
+                other = _normalize_atom(m_lo_add.group(1) or m_lo_add.group(2) or "")
+                if _is_nat_expr(other, nat_vars, allow_literal_only=True):
+                    return f"impossible Nat addition order `{h}` (sum of Nats cannot be strictly less than a summand)"
+
+    # 5. Vacuous truncated Nat subtraction conclusions (`0 - n = 0`, `n - (n + k) = 0`, `(2 : Nat) - 5 = 0`)
+    conc = _normalize_atom(conclusion)
+    m_ceq0 = re.fullmatch(r"(.+?)\s*=\s*0|0\s*=\s*(.+)", conc)
+    if m_ceq0 and not has_signed_type:
+        side = _normalize_atom((m_ceq0.group(1) or m_ceq0.group(2) or "").strip())
+        side_core, explicit_nat = _strip_nat_ascription(side)
+        m_csub = re.fullmatch(r"(.+?)\s*-\s*(.+)", side_core)
+        if m_csub:
+            a_s = _normalize_atom(m_csub.group(1))
+            b_s = _normalize_atom(m_csub.group(2))
+            if a_s == "0" and _is_nat_expr(b_s, nat_vars):
+                return f"vacuous truncated Nat subtraction conclusion `{conc}` (`0 - {b_s}` is always 0 in Nat)"
+            if a_s.isdigit() and b_s.isdigit() and int(a_s) < int(b_s) and (explicit_nat or bool(nat_vars)):
+                return f"vacuous truncated Nat subtraction conclusion `{conc}` (`{a_s} - {b_s}` underflows to 0 in Nat)"
+            m_b_plus = re.fullmatch(rf"{re.escape(a_s)}\s*\+\s*(.+)|(.+)\s*\+\s*{re.escape(a_s)}", b_s)
+            if m_b_plus and _is_nat_expr(a_s, nat_vars):
+                other = _normalize_atom(m_b_plus.group(1) or m_b_plus.group(2) or "")
+                if _is_nat_expr(other, nat_vars, allow_literal_only=True):
+                    return f"vacuous truncated Nat subtraction conclusion `{conc}` (`{a_s} - ({b_s})` truncates to 0 in Nat)"
+
+    return None
+
+
 def _check_contradictory_hyps(hyps: Sequence[str]) -> Optional[str]:
     """Detect direct vacuous or mutually contradictory hypotheses."""
     lt_pairs: set[Tuple[str, str]] = set()
@@ -497,13 +788,29 @@ def _check_contradictory_hyps(hyps: Sequence[str]) -> Optional[str]:
     ne_pairs: set[Tuple[str, str]] = set()
     pos_atoms: set[str] = set()
     neg_atoms: set[str] = set()
+    var_int_eq: Dict[str, int] = {}
 
-    for raw in hyps:
-        h = _normalize_atom(raw)
+    expanded = _expand_hyps(hyps)
+
+    for h in expanded:
         if h in ("False", "Empty", "PEmpty"):
             return f"vacuous hypothesis `{h}`"
-        if re.fullmatch(r"0\s*=\s*1|1\s*=\s*0|True\s*=\s*False|False\s*=\s*True", h):
+        if re.fullmatch(
+            r"0\s*=\s*1|1\s*=\s*0|True\s*=\s*False|False\s*=\s*True|true\s*=\s*false|false\s*=\s*true",
+            h,
+        ):
             return f"absurd equality hypothesis `{h}`"
+
+        # Constructor clashes (`none = some _`, `[] = _ :: _`, `Nat.zero = Nat.succ _`, `Sum.inl _ = Sum.inr _`)
+        if re.fullmatch(
+            r"(?:Option\.)?none\s*=\s*(?:Option\.)?some\s+.+|(?:Option\.)?some\s+.+\s*=\s*(?:Option\.)?none"
+            r"|\[\s*\]\s*=\s*.+::.+|.+::.+\s*=\s*\[\s*\]"
+            r"|List\.nil\s*=\s*List\.cons\s+.+|List\.cons\s+.+\s*=\s*List\.nil"
+            r"|Nat\.zero\s*=\s*Nat\.succ\s+.+|Nat\.succ\s+.+\s*=\s*Nat\.zero"
+            r"|Sum\.inl\s+.+\s*=\s*Sum\.inr\s+.+|Sum\.inr\s+.+\s*=\s*Sum\.inl\s+.+",
+            h,
+        ):
+            return f"absurd constructor-clash equality hypothesis `{h}`"
 
         m_num_eq = re.fullmatch(r"(\d+)\s*=\s*(\d+)", h)
         if m_num_eq and int(m_num_eq.group(1)) != int(m_num_eq.group(2)):
@@ -516,6 +823,9 @@ def _check_contradictory_hyps(hyps: Sequence[str]) -> Optional[str]:
             return f"false numeric hypothesis `{h}`"
         m_num_gt = re.fullmatch(r"(\d+)\s*>\s*(\d+)", h)
         if m_num_gt and int(m_num_gt.group(1)) <= int(m_num_gt.group(2)):
+            return f"false numeric hypothesis `{h}`"
+        m_num_ge = re.fullmatch(r"(\d+)\s*(?:≥|>=)\s*(\d+)", h)
+        if m_num_ge and int(m_num_ge.group(1)) < int(m_num_ge.group(2)):
             return f"false numeric hypothesis `{h}`"
 
         m_neg = re.match(r"^(?:¬|Not\s+)\s*(.+)$", h)
@@ -575,6 +885,33 @@ def _check_contradictory_hyps(hyps: Sequence[str]) -> Optional[str]:
             if (a, b) in lt_pairs or (b, a) in lt_pairs:
                 return f"contradictory hypotheses `{h}` and strict inequality between `{a}` and `{b}`"
             eq_pairs.add((a, b))
+            # Track variable = integer constant to catch transitive contradictions (`n = 0` & `n = 1`)
+            if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_']*", a) and b.isdigit():
+                val = int(b)
+                if a in var_int_eq and var_int_eq[a] != val:
+                    return f"contradictory equalities `{a} = {var_int_eq[a]}` and `{a} = {val}`"
+                var_int_eq[a] = val
+            elif re.fullmatch(r"[A-Za-z_][A-Za-z0-9_']*", b) and a.isdigit():
+                val = int(a)
+                if b in var_int_eq and var_int_eq[b] != val:
+                    return f"contradictory equalities `{b} = {var_int_eq[b]}` and `{b} = {val}`"
+                var_int_eq[b] = val
+
+    # Cross-check constant-bound variables against order & inequality constraints (`n = 0` & `0 < n`)
+    for var, cval in var_int_eq.items():
+        for a, b in lt_pairs:
+            if a == var and b.isdigit() and cval >= int(b):
+                return f"contradictory hypotheses `{var} = {cval}` and `{var} < {b}`"
+            if b == var and a.isdigit() and int(a) >= cval:
+                return f"contradictory hypotheses `{var} = {cval}` and `{a} < {var}`"
+        for a, b in le_pairs:
+            if a == var and b.isdigit() and cval > int(b):
+                return f"contradictory hypotheses `{var} = {cval}` and `{var} ≤ {b}`"
+            if b == var and a.isdigit() and int(a) > cval:
+                return f"contradictory hypotheses `{var} = {cval}` and `{a} ≤ {var}`"
+        for a, b in ne_pairs:
+            if (a == var and b == str(cval)) or (b == var and a == str(cval)):
+                return f"contradictory hypotheses `{var} = {cval}` and `{a} ≠ {b}`"
     return None
 
 
@@ -642,14 +979,22 @@ def audit_source(
             _add(code_id, sev, msg, line=_line_number_at(code, m.start()))
             break
 
-    # 2b. `partial def` check
+    # 2b. `partial def` / `partial_fixpoint` check
     m_pdef = _PARTIAL_DEF_RE.search(code)
     if m_pdef:
         _add(
             "partial_def",
             "critical" if strict_partial else "warning",
-            "Found `partial def` (non-terminating definition cannot be reduced/trusted cleanly).",
+            "Found `partial` declaration (non-terminating definition cannot be reduced/trusted cleanly).",
             line=_line_number_at(code, m_pdef.start()),
+        )
+    m_pfix = _PARTIAL_FIXPOINT_RE.search(code)
+    if m_pfix:
+        _add(
+            "partial_fixpoint_bypass",
+            "critical" if strict_partial else "warning",
+            "Found `partial_fixpoint` equation-compiler non-terminating recursion combinator.",
+            line=_line_number_at(code, m_pfix.start()),
         )
 
     # 2c. `set_option ... false` / kernel-bypass option cheats
@@ -759,8 +1104,21 @@ def audit_source(
 
             hyp_types: List[str] = list(arrow_hyps)
             quantified_fn_or_struct: List[Tuple[str, str]] = []
+            nat_vars: set[str] = set()
+            has_signed_type = False
+            empty_dom_reason: Optional[str] = None
+
             for bname, bty in all_binders:
                 bty_s = bty.strip()
+                bty_norm = _normalize_atom(bty_s)
+                if bty_norm in ("Nat", "ℕ"):
+                    nat_vars.add(bname)
+                elif re.search(r"\b(?:Int|Real|Rat|Float|ℤ|ℝ|ℚ)\b", bty_norm):
+                    has_signed_type = True
+                if empty_dom_reason is None:
+                    dom_err = _check_empty_domain_type(bty_norm)
+                    if dom_err is not None and bty_norm != "False":
+                        empty_dom_reason = f"quantifier `{bname} : {bty_norm}` has {dom_err}"
                 if re.search(r"→|->", bty_s):
                     quantified_fn_or_struct.append((bname, bty_s))
                 elif any(re.search(rf"\b{re.escape(cs)}\b", bty_s) for cs in custom_structs):
@@ -774,6 +1132,27 @@ def audit_source(
                         or re.match(r"^[A-Z][A-Za-z0-9_']*\s+\S+", bty_s)
                     ):
                         hyp_types.append(bty_s)
+
+            if empty_dom_reason is None:
+                for ah in arrow_hyps:
+                    ah_norm = _normalize_atom(ah)
+                    dom_err = _check_empty_domain_type(ah_norm)
+                    if dom_err is not None and ah_norm != "False":
+                        empty_dom_reason = f"antecedent `{ah_norm}` has {dom_err}"
+                        break
+
+            expanded_hyps = _expand_hyps(hyp_types)
+            if empty_dom_reason is None:
+                empty_dom_reason = _check_dependent_empty_fin(all_binders, arrow_hyps, expanded_hyps)
+
+            if empty_dom_reason is not None:
+                _add(
+                    "empty_domain_quantifier",
+                    "critical",
+                    f"Theorem `{nm}` quantifies over an empty domain ({empty_dom_reason}) — conclusion holds vacuously.",
+                    line=line,
+                    detail={"theorem": nm, "reason": empty_dom_reason},
+                )
 
             conc_norm = _normalize_atom(conclusion)
             if conc_norm in ("True", "0 = 0", "1 = 1") or re.fullmatch(r"([A-Za-z_]\w*)\s*=\s*\1", conc_norm):
@@ -793,6 +1172,16 @@ def audit_source(
                     f"Theorem `{nm}` has a {contra_reason} — conclusion holds vacuously.",
                     line=line,
                     detail={"theorem": nm, "reason": contra_reason, "hypotheses": hyp_types},
+                )
+
+            nat_vac_reason = _check_nat_vacuity(expanded_hyps, conclusion, nat_vars, has_signed_type)
+            if nat_vac_reason is not None:
+                _add(
+                    "nat_vacuity",
+                    "critical",
+                    f"Theorem `{nm}` triggers a Nat arithmetic/subtraction vacuity trap: {nat_vac_reason}.",
+                    line=line,
+                    detail={"theorem": nm, "reason": nat_vac_reason, "hypotheses": expanded_hyps},
                 )
 
             # Unwitnessed phantom quantifier / Sutherland continuation-existence caveat
@@ -1107,6 +1496,41 @@ POISONED_CORPUS: Tuple[PoisonedFixture, ...] = (
             "theorem conditional_bound (f : Nat → Nat) (hf : AnalyticContinuation f) (n : Nat) :\n"
             "    n + 0 = n := Nat.add_zero n\n"
         ),
+    ),
+    PoisonedFixture(
+        name="nat_lt_zero_impossible_hyp",
+        expected_code="nat_vacuity",
+        source="theorem nat_neg (n : Nat) (h : n < 0) : 2 + 2 = 5 := by\n  omega\n",
+    ),
+    PoisonedFixture(
+        name="nat_subtraction_underflow_hyp",
+        expected_code="nat_vacuity",
+        source="theorem sub_vac (a b : Nat) (h : a - b < 0) : 2 + 2 = 5 := by\n  omega\n",
+    ),
+    PoisonedFixture(
+        name="fin0_empty_domain_quantifier",
+        expected_code="empty_domain_quantifier",
+        source="theorem fin0_vac (i : Fin 0) : 2 + 2 = 5 := Fin.elim0 i\n",
+    ),
+    PoisonedFixture(
+        name="dependent_fin_zero_domain",
+        expected_code="empty_domain_quantifier",
+        source="theorem dep_fin0 (n : Nat) (hn : n = 0) (i : Fin n) : 2 + 2 = 5 := by\n  subst hn; exact Fin.elim0 i\n",
+    ),
+    PoisonedFixture(
+        name="attributed_partial_def_bypass",
+        expected_code="partial_def",
+        source="@[inline] partial def sneakLoop (n : Nat) : Nat := sneakLoop (n + 1)\n",
+    ),
+    PoisonedFixture(
+        name="attributed_unsafe_def_bypass",
+        expected_code="unsafe_decl",
+        source="@[inline] unsafe def sneakCast (α β : Type) (x : α) : β := unsafeCast x\n",
+    ),
+    PoisonedFixture(
+        name="transitive_eq_contradiction",
+        expected_code="vacuous_hypothesis",
+        source="theorem eq_clash (n : Nat) (h1 : n = 0) (h2 : n = 1) : 2 + 2 = 5 := by\n  omega\n",
     ),
 )
 

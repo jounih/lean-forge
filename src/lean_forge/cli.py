@@ -1,4 +1,4 @@
-"""Command-line interface for ``lean-forge`` (`audit`, `verify`, `bundle`, `bench`)."""
+"""Command-line interface for ``lean-forge`` (`audit`, `verify`, `env-audit`, `bundle`, `lock`, `collimator`, `faithfulness`, `bench`)."""
 
 from __future__ import annotations
 
@@ -22,6 +22,7 @@ from .accel import (
 from .audit import (
     CLEAN_CONTROL_CORPUS,
     audit_file,
+    audit_project,
     audit_source,
     create_tdb_lockfile,
     run_poisoned_corpus_self_test,
@@ -29,6 +30,14 @@ from .audit import (
 )
 from .bundle import bundle_directory, discover_lean_files, verify_manifest
 from .env_audit import audit_file_environment
+from .golden_collimator import (
+    FaithfulnessWeights,
+    StatementLock,
+    audit_witnesses,
+    compute_faithfulness_graph,
+    run_collimator,
+    verify_statement_lock,
+)
 from .verify import LeanVerifier, ParallelLeanPool, PersistentLeanServer
 
 
@@ -90,7 +99,10 @@ def _cmd_audit(args: argparse.Namespace) -> int:
         root = Path(args.root or ".").resolve()
         tdb_res = verify_tdb_lockfile(root, args.tdb_lock)
 
-    reports = [audit_file(f, strict_partial=not args.allow_partial_def) for f in files]
+    if getattr(args, "project", False) and len(files) > 1:
+        reports = audit_project(files, strict_partial=not args.allow_partial_def)
+    else:
+        reports = [audit_file(f, strict_partial=not args.allow_partial_def) for f in files]
     all_clean = all(r.clean for r in reports) and (tdb_res is None or tdb_res.ok)
 
     if args.json:
@@ -341,6 +353,177 @@ def run_benchmark() -> Dict[str, Any]:
     }
 
 
+def _cmd_lock(args: argparse.Namespace) -> int:
+    if args.create:
+        files = _collect_target_files(args.paths)
+        if not files:
+            print("No .lean files specified to lock.", file=sys.stderr)
+            return 2
+        root = Path(args.root).resolve() if args.root else None
+        lock = StatementLock.from_files(
+            files,
+            root_dir=root,
+            lock_definitions=not args.header_only,
+            include_private=not args.public_only,
+        )
+        lock.save(args.create)
+        if args.json:
+            print(json.dumps(lock.to_dict(), indent=2))
+        else:
+            print(
+                f"[LOCKED] Wrote StatementLock ({lock.total_declarations} declarations "
+                f"across {len(lock.files)} file(s)) -> {args.create}"
+            )
+        return 0
+
+    if args.verify:
+        root = Path(args.root).resolve() if args.root else None
+        if len(args.paths) == 1:
+            target: Any = Path(args.paths[0])
+        elif len(args.paths) > 1:
+            files = _collect_target_files(args.paths)
+            target = {
+                (f.resolve().relative_to(root).as_posix() if root is not None else f.resolve().as_posix()): f.read_text(
+                    encoding="utf-8"
+                )
+                for f in files
+            }
+        else:
+            target = root if root is not None else Path(".")
+        diff = verify_statement_lock(
+            args.verify,
+            target,
+            root_dir=root,
+            allow_added=not args.strict_added,
+        )
+        if args.json:
+            print(json.dumps(diff.to_dict(), indent=2))
+        else:
+            tag = "PASS" if diff.ok else "FAIL"
+            print(
+                f"[{tag}] StatementLock check: {len(diff.unchanged)}/{diff.checked} unchanged, "
+                f"{len(diff.drifted)} drifted, {len(diff.missing)} missing, {len(diff.added)} added"
+            )
+            for dr in diff.drifted:
+                print(f"  ~ DRIFT {dr.name} ({dr.kind}):")
+                for ln in dr.diff.splitlines():
+                    print(f"      {ln}")
+            for ms in diff.missing:
+                print(f"  - MISSING {ms}")
+        return 0 if diff.ok else 1
+
+    print("Specify either --create LOCKFILE or --verify LOCKFILE.", file=sys.stderr)
+    return 2
+
+
+def _cmd_collimator(args: argparse.Namespace) -> int:
+    target_path = Path(args.file)
+    if not target_path.is_file():
+        print(f"File not found: {args.file}", file=sys.stderr)
+        return 2
+    source = target_path.read_text(encoding="utf-8")
+    harness_src = Path(args.harness).read_text(encoding="utf-8") if args.harness else ""
+    witness_src = Path(args.witness_file).read_text(encoding="utf-8") if args.witness_file else None
+
+    w_rep = None
+    if args.witness_audit or witness_src is not None:
+        w_rep = audit_witnesses(
+            source,
+            witness_source=witness_src,
+            witness_path=args.witness_file,
+            source_path=str(target_path),
+            lake_dir=args.lake_dir,
+            compile_witness=bool(args.compile_witness),
+            timeout_s=args.timeout,
+        )
+
+    col_rep = None
+    if not args.witness_only:
+        col_rep = run_collimator(
+            source,
+            harness_source=harness_src,
+            target_decls=args.target or None,
+            operators=args.operator or None,
+            max_mutants=args.max_mutants,
+            lake_dir=args.lake_dir,
+            timeout_s=args.timeout,
+            max_workers=args.workers,
+            min_mutation_score=args.min_score,
+            separate_harness=args.separate_harness,
+            module_name=args.module_name,
+        )
+
+    ok = (col_rep.ok if col_rep is not None else True) and (w_rep.ok if w_rep is not None else True)
+    if args.json:
+        payload: Dict[str, Any] = {"ok": ok, "file": str(target_path)}
+        if col_rep is not None:
+            payload["collimator"] = col_rep.to_dict()
+        if w_rep is not None:
+            payload["witness_audit"] = w_rep.to_dict()
+        print(json.dumps(payload, indent=2))
+    else:
+        if col_rep is not None:
+            status = "PASS" if col_rep.ok else "FAIL"
+            print(
+                f"[{status}] Collimator {target_path}: canonical={'PASS' if col_rep.canonical_passed else 'FAIL'} "
+                f"({col_rep.canonical_elapsed_ms:.1f}ms), "
+                f"killed={col_rep.mutants_killed}/{col_rep.total_mutants} "
+                f"(score={col_rep.mutation_score:.1%}, lean={col_rep.lean_version})"
+            )
+            if col_rep.canonical_error:
+                print(f"  ! {col_rep.canonical_error}")
+            for s in col_rep.surviving_mutants:
+                print(f"  ~ SURVIVED [{s.operator}] {s.mutant_id}: {s.description}")
+        if w_rep is not None:
+            wstatus = "PASS" if w_rep.ok else "WARN"
+            print(
+                f"[{wstatus}] Witness audit: structures={w_rep.structures_witnessed_nondegenerate}/{w_rep.structures_total}, "
+                f"theorems={w_rep.theorems_witnessed_nondegenerate}/{w_rep.theorems_total}, "
+                f"unexercised_hyps={len(w_rep.unexercised_hypotheses)}, "
+                f"compiled={w_rep.witness_compiled}"
+            )
+            for iss in w_rep.issues:
+                if iss.severity in ("critical", "warning"):
+                    print(f"  - [{iss.severity}] {iss.code}: {iss.message}")
+    return 0 if ok else 1
+
+
+def _cmd_faithfulness(args: argparse.Namespace) -> int:
+    data = json.loads(Path(args.spec_json).read_text(encoding="utf-8"))
+    modules = data.get("modules", {})
+    imports = data.get("imports", {})
+    weights_raw = data.get("weights")
+    weights = (
+        FaithfulnessWeights(
+            tests=float(weights_raw.get("tests", 0.25)),
+            mutants_killed=float(weights_raw.get("mutants_killed", 0.30)),
+            audit_clean=float(weights_raw.get("audit_clean", 0.25)),
+            semantic_agreement=float(weights_raw.get("semantic_agreement", 0.20)),
+        )
+        if isinstance(weights_raw, dict)
+        else None
+    )
+    pinnacles = args.pinnacle or data.get("pinnacles")
+    rep = compute_faithfulness_graph(
+        modules,
+        imports,
+        weights=weights,
+        pinnacles=pinnacles,
+    )
+    if args.json:
+        print(json.dumps(rep.to_dict(), indent=2))
+    else:
+        print(f"Faithfulness Graph ({len(rep.modules)} modules, global_min={rep.global_min_score:.4f})")
+        for p in rep.pinnacles:
+            ps = rep.pinnacle_summary[p]
+            cap_note = f"CAPPED by {ps['bottlenecks']}" if ps["capped_by_dependency"] else f"self ({ps['bottlenecks']})"
+            print(
+                f"  [PINNACLE] {p}: local={ps['local_score']:.4f} -> capped={ps['capped_score']:.4f} "
+                f"({cap_note}, weakest={ps['bottleneck_weakest_channels']})"
+            )
+    return 0
+
+
 def _cmd_bench(args: argparse.Namespace) -> int:
     data = run_benchmark()
     if args.json:
@@ -383,6 +566,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_aud.add_argument("--create-lock", help="Create a TDB SHA-256 lockfile JSON for the given files")
     p_aud.add_argument("--root", help="Root directory for relative lockfile paths")
     p_aud.add_argument("--allow-partial-def", action="store_true", help="Downgrade partial def from critical to warning")
+    p_aud.add_argument(
+        "--project",
+        action="store_true",
+        help="Resolve existence/constructive witnesses across all supplied sibling .lean files",
+    )
     p_aud.add_argument("--json", action="store_true", help="Output JSON")
     p_aud.set_defaults(func=_cmd_audit)
 
@@ -433,6 +621,42 @@ def build_parser() -> argparse.ArgumentParser:
     p_bun.add_argument("--no-env-audit", action="store_true", help="Skip compiled Lean Environment constant walk")
     p_bun.add_argument("--json", action="store_true", help="Output JSON")
     p_bun.set_defaults(func=_cmd_bundle)
+
+    p_lock = sub.add_parser("lock", help="Freeze and verify Lean 4 statement/definition SHA-256 signatures")
+    p_lock.add_argument("paths", nargs="*", help="Lean files or directories")
+    p_lock.add_argument("--create", help="Write StatementLock JSON to this path")
+    p_lock.add_argument("--verify", help="Verify current files against an existing StatementLock JSON")
+    p_lock.add_argument("--root", help="Optional root directory for relative file keys")
+    p_lock.add_argument("--header-only", action="store_true", help="Hash only declaration headers even for defs/structures")
+    p_lock.add_argument("--public-only", action="store_true", help="Exclude private declarations from lock")
+    p_lock.add_argument("--strict-added", action="store_true", help="Fail verification if new declarations were added")
+    p_lock.add_argument("--json", action="store_true", help="Output JSON")
+    p_lock.set_defaults(func=_cmd_lock)
+
+    p_col = sub.add_parser("collimator", help="Run planted-mutant collimator and witness degeneracy audit in Lean 4")
+    p_col.add_argument("file", help="Target .lean file")
+    p_col.add_argument("--harness", help="Optional Lean test/witness harness file appended to target")
+    p_col.add_argument("--target", action="append", help="Specific declaration name(s) to mutate (repeatable)")
+    p_col.add_argument("--operator", action="append", help="Mutation operator(s) to enable (repeatable)")
+    p_col.add_argument("--lake-dir", help="Lake project directory (uses `lake env` Lean toolchain and LEAN_PATH)")
+    p_col.add_argument("--max-mutants", type=int, default=16, help="Maximum planted mutants to test")
+    p_col.add_argument("--min-score", type=float, default=1.0, help="Minimum mutation kill ratio required to pass")
+    p_col.add_argument("--workers", type=int, default=4, help="Parallel Lean worker count")
+    p_col.add_argument("--timeout", type=float, default=120.0, help="Per-compile timeout in seconds")
+    p_col.add_argument("--separate-harness", action="store_true", help="Compile mutated module to .olean before running harness")
+    p_col.add_argument("--module-name", help="Dotted Lean module name when using --separate-harness")
+    p_col.add_argument("--witness-audit", action="store_true", help="Also run non-degenerate witness & hypothesis audit")
+    p_col.add_argument("--witness-only", action="store_true", help="Run only witness audit without mutation loop")
+    p_col.add_argument("--witness-file", help="Optional external witness .lean file to audit (and optionally compile)")
+    p_col.add_argument("--compile-witness", action="store_true", help="Compile witness file live in Lean 4")
+    p_col.add_argument("--json", action="store_true", help="Output JSON")
+    p_col.set_defaults(func=_cmd_collimator)
+
+    p_faith = sub.add_parser("faithfulness", help="Compute dependency-capped faithfulness scores across a module DAG")
+    p_faith.add_argument("spec_json", help="JSON file containing `modules`, `imports`, and optional `weights`/`pinnacles`")
+    p_faith.add_argument("--pinnacle", action="append", help="Override pinnacle module(s) (repeatable)")
+    p_faith.add_argument("--json", action="store_true", help="Output JSON")
+    p_faith.set_defaults(func=_cmd_faithfulness)
 
     p_bench = sub.add_parser("bench", help="Run audit, trie, e-graph, and live Lean verification benchmark")
     p_bench.add_argument("--json", action="store_true", help="Output JSON")

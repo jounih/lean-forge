@@ -13,11 +13,12 @@ Formal-verification pipelines — especially those pairing Lean 4 with automated
 1. **Silent proof & specification cheating**: A file compiles cleanly, yet smuggles in `sorry`, `admit`, `native_decide`, `@[extern]`, `unsafe`, `set_option ... false`, contradictory hypotheses (`0 = 1`, `a < b ∧ b < a`), trivial `True` goals, shadowed core definitions (`def Nat.Prime ... := True`), macro-generated axioms, toolchain-module spoofing (`Init.lean`), or unwitnessed phantom quantifiers (where an assumed function never appears in the conclusion and has no existence proof).
 2. **Slow verification & ad-hoc release artifacts**: Cold-spawning `lean` on every proof attempt costs hundreds of milliseconds per theorem, multi-file repositories need topological `LEAN_PATH` builds, and sharing verified Lean code lacks a standard tamper-evident manifest tying SHA-256 checksums, Lean version, compiled `Environment` axiom walks, and `leanchecker --fresh` replay together.
 
-`lean-forge` packages five focused, zero-dependency modules plus a CLI and MCP server:
+`lean-forge` packages six focused, zero-dependency modules plus a CLI and MCP server:
 
 | Module | What it does |
 | --- | --- |
 | `lean_forge.audit` | Hostile proof-integrity & spec-vacuity auditor, SHA-256 Trusted Definition Base (TDB) lockfiles, and a built-in 17-fixture adversarial self-test corpus. |
+| `lean_forge.golden_collimator` | Golden-Library Faithfulness Collimator: declaration-level SHA-256 statement locks (ignoring proof refactors while catching spec drift), parallel live Lean 4 planted-mutant collimation (`drop_hypothesis`, `flip_relation`, `weaken_bound`, `mutate_def_clause`), non-degenerate concrete witness auditing, and transitive `min`-capped faithfulness graphs with zero proof-progress bleed. |
 | `lean_forge.env_audit` | Post-elaboration Lean `Environment` constant walker (inspects compiled `.olean` binaries for transitive `sorryAx`, `ofReduceBool`/`trustCompiler`, custom axioms, `opaque`/`unsafe`/`extern`, and spoofed toolchain modules) plus topological multi-file `LEAN_PATH` dependency resolution. |
 | `lean_forge.verify` | Fail-closed `LeanVerifier` (`lean -DwarningAsError=true` + `leanchecker --fresh` + compiled `Environment` walk + `#print axioms`), topological-wave `ParallelLeanPool`, and `PersistentLeanServer` (warm in-RAM LSP verification in ~5 ms/theorem). |
 | `lean_forge.accel` | Dependency-free `MacroPrefixTrie` (alpha-invariant goal-signature tactic caching & identifier prefix autocomplete) and `RewriteEGraph` (β-NF algebraic equality saturation emitting Lean 4 `rw`/`calc` hints). |
@@ -81,6 +82,12 @@ lean-forge bundle examples/ --verify-manifest release_manifest/VERIFICATION_MANI
 
 # 6. Run the built-in live benchmark
 lean-forge bench
+
+# 7. Golden-Library Faithfulness Collimator: statement lock, planted mutants & faithfulness graph
+lean-forge lock MyLib.lean --create-lock stmt.lock.json
+lean-forge lock MyLib.lean --verify-lock stmt.lock.json
+lean-forge collimator MyLib.lean --target my_theorem --workers 4
+lean-forge faithfulness --scores scores.json --files MyLib.lean DepLib.lean
 ```
 
 ### Python API
@@ -144,6 +151,7 @@ assert full_res.ok
 - `lean_forge_bundle`
 - `lean_forge_self_test`
 - `lean_forge_egraph_hints`
+- `lean_forge_collimator` (`lock_create`, `lock_verify`, `witness_audit`, `collimator`, `faithfulness`)
 
 Example MCP client config:
 

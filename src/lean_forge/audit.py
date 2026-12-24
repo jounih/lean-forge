@@ -915,6 +915,35 @@ def _check_contradictory_hyps(hyps: Sequence[str]) -> Optional[str]:
     return None
 
 
+def _extract_witness_snippets(code: str) -> Tuple[List[Tuple[str, str]], str]:
+    """Extract existential conclusions, constructive predicate-instantiation conclusions,
+    and concrete definition signatures from stripped Lean 4 code for witness resolution."""
+    decls = _extract_declarations(code)
+    ex_concs: List[Tuple[str, str]] = []
+    concrete_def_types = "\n".join(d["sig"] for d in decls if d["kw"] in ("def", "abbrev", "instance"))
+    for d in decls:
+        if d["kw"] in ("theorem", "lemma"):
+            sig_b, d_ret = _extract_binders_and_type(d["sig"])
+            fa_b, d_inner = _extract_forall_binders(d_ret)
+            d_parts = _split_top_level_arrows(d_inner)
+            d_conc = d_parts[-1] if d_parts else d_inner
+            if "∃" in d_conc or "Exists" in d_conc or "Nonempty" in d_conc:
+                ex_concs.append((d["name"], d_conc))
+            else:
+                # Also recognize constructive predicate-instantiation witnesses (e.g.
+                # `theorem my_example : RespectsSteps H g concreteMap` where the predicate
+                # is proved unconditionally, not assumed in hypotheses).
+                m_head = re.match(r"^\s*([A-Z][A-Za-z0-9_'.]*)\b", d_conc)
+                if m_head:
+                    head_pred = m_head.group(1).split(".")[-1]
+                    hyps_txt = "\n".join(
+                        [bty for _, bty in (sig_b + fa_b)] + list(d_parts[:-1])
+                    )
+                    if not re.search(rf"\b{re.escape(head_pred)}\b", hyps_txt):
+                        ex_concs.append((d["name"], d_conc))
+    return ex_concs, concrete_def_types
+
+
 def audit_source(
     source: str,
     *,
@@ -922,6 +951,8 @@ def audit_source(
     expected_signatures: Optional[Sequence[str]] = None,
     strict_partial: bool = True,
     source_path: Optional[str] = None,
+    extra_witness_text: str = "",
+    extra_def_types: str = "",
 ) -> AuditReport:
     """Run hostile TDB integrity + specification-vacuity audit on Lean 4 source code.
 
@@ -1030,20 +1061,14 @@ def audit_source(
     decls = _extract_declarations(code)
     declared_theorems: Dict[str, Dict[str, Any]] = {}
     custom_structs: set[str] = set()
-    existential_conclusions: List[Tuple[str, str]] = []
-    concrete_def_types = "\n".join(d["sig"] for d in decls if d["kw"] in ("def", "abbrev", "instance"))
+    existential_conclusions, local_def_types = _extract_witness_snippets(code)
+    concrete_def_types = local_def_types + ("\n" + extra_def_types if extra_def_types else "")
 
     for d in decls:
         if d["kw"] in ("structure", "class"):
             custom_structs.add(d["name"])
         if d["kw"] in ("theorem", "lemma"):
             declared_theorems[d["name"]] = d
-            _, d_ret = _extract_binders_and_type(d["sig"])
-            _, d_inner = _extract_forall_binders(d_ret)
-            d_parts = _split_top_level_arrows(d_inner)
-            d_conc = d_parts[-1] if d_parts else d_inner
-            if "∃" in d_conc or "Exists" in d_conc or "Nonempty" in d_conc:
-                existential_conclusions.append((d["name"], d_conc))
 
     for d in decls:
         kw = d["kw"]
@@ -1205,6 +1230,8 @@ def audit_source(
                 other_ex_text = "\n".join(
                     conc for thm_nm, conc in existential_conclusions if thm_nm != nm
                 )
+                if extra_witness_text:
+                    other_ex_text = (other_ex_text + "\n" + extra_witness_text) if other_ex_text else extra_witness_text
                 has_existence_witness = any(
                     re.search(rf"\b{re.escape(pname)}\b", other_ex_text) for pname in pred_names
                 )
@@ -1299,6 +1326,8 @@ def audit_file(
     expected_theorems: Optional[Sequence[str]] = None,
     expected_signatures: Optional[Sequence[str]] = None,
     strict_partial: bool = True,
+    extra_witness_text: str = "",
+    extra_def_types: str = "",
 ) -> AuditReport:
     """Read and audit a ``.lean`` file from disk."""
     p = Path(path)
@@ -1309,7 +1338,47 @@ def audit_file(
         expected_signatures=expected_signatures,
         strict_partial=strict_partial,
         source_path=str(p),
+        extra_witness_text=extra_witness_text,
+        extra_def_types=extra_def_types,
     )
+
+
+def audit_project(
+    paths: Sequence[str | Path],
+    *,
+    strict_partial: bool = True,
+) -> List[AuditReport]:
+    """Audit multiple ``.lean`` files together with cross-file existence-witness resolution.
+
+    In multi-file Lean 4 projects (where theorems in `Core.lean` quantify over a predicate
+    whose existence/constructive witnesses are proved in sibling `Examples.lean` / `Sanity.lean`
+    files), project-wide witness indexing resolves cross-file witnesses without weakening any
+    critical integrity or spec-vacuity check.
+    """
+    resolved = [Path(p) for p in paths]
+    sources: List[str] = [p.read_text(encoding="utf-8") for p in resolved]
+    per_file_witnesses: List[str] = []
+    per_file_defs: List[str] = []
+    for src in sources:
+        stripped, _ = strip_lean_comments_and_strings(src)
+        ex_concs, def_types = _extract_witness_snippets(stripped)
+        per_file_witnesses.append("\n".join(conc for _, conc in ex_concs))
+        per_file_defs.append(def_types)
+
+    reports: List[AuditReport] = []
+    for idx, (p, src) in enumerate(zip(resolved, sources)):
+        sibling_witnesses = "\n".join(w for j, w in enumerate(per_file_witnesses) if j != idx and w)
+        sibling_defs = "\n".join(d for j, d in enumerate(per_file_defs) if j != idx and d)
+        reports.append(
+            audit_source(
+                src,
+                strict_partial=strict_partial,
+                source_path=str(p),
+                extra_witness_text=sibling_witnesses,
+                extra_def_types=sibling_defs,
+            )
+        )
+    return reports
 
 
 # ---------------------------------------------------------------------------

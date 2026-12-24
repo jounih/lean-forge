@@ -106,6 +106,17 @@ private def isInternalHelper (n : Name) : Bool :=
     s.endsWith ".brecOn" || s.endsWith ".below" || s.endsWith ".noConfusion" ||
     s.endsWith ".noConfusionType" || s.endsWith ".binductionOn" || s.endsWith ".injEq"
 
+private def isCompilerCtorIdxImpl (env : Environment) (n ib : Name) : Bool :=
+  match n with
+  | .str parent "ctorIdx" =>
+    if ib == (n ++ `_impl) then
+      match env.find? parent with
+      | some (.inductInfo _) => true
+      | _ => false
+    else
+      false
+  | _ => false
+
 private def constKindStr : ConstantInfo → String
   | .thmInfo _ => "thm"
   | .defnInfo _ => "defn"
@@ -175,7 +186,7 @@ unsafe def main (args : List String) : IO Unit := do
               if isExtern env n && !isFromToolchain env n then
                 IO.println s!"EXTERN|{r}|{n}"
               if let some ib := Compiler.getImplementedBy? env n then
-                if !isFromToolchain env n then
+                if !isFromToolchain env n && !isCompilerCtorIdxImpl env n ib then
                   IO.println s!"IMPLBY|{r}|{n}|{ib}"
     IO.println s!"STATS|{totalVisited}"
   | _ => IO.println "USAGE"

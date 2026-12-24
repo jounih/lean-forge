@@ -29,6 +29,13 @@ from .accel import (
 from .audit import audit_source, run_poisoned_corpus_self_test
 from .bundle import bundle_directory
 from .env_audit import audit_file_environment, audit_source_environment
+from .golden_collimator import (
+    StatementLock,
+    audit_witnesses,
+    compute_faithfulness_graph,
+    run_collimator,
+    verify_statement_lock,
+)
 from .verify import LeanVerifier
 
 SERVER_INFO: Dict[str, str] = {
@@ -125,6 +132,27 @@ TOOLS: List[Dict[str, Any]] = [
                 "max_iters": {"type": "integer", "default": 4},
             },
             "required": ["lhs", "rhs"],
+        },
+    },
+    {
+        "name": "lean_forge_collimator",
+        "description": "Golden-library faithfulness collimator: statement lock, planted-mutant testing, witness audit, or dependency-capped faithfulness.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "mode": {
+                    "type": "string",
+                    "enum": ["lock", "verify_lock", "collimator", "witness_audit", "faithfulness"],
+                },
+                "source": {"type": "string"},
+                "harness_source": {"type": "string"},
+                "lock": {"type": "object"},
+                "target_decls": {"type": "array", "items": {"type": "string"}},
+                "max_mutants": {"type": "integer", "default": 12},
+                "modules": {"type": "object"},
+                "imports": {"type": "object"},
+            },
+            "required": ["mode"],
         },
     },
 ]
@@ -261,6 +289,31 @@ def call_tool(name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
             "calc_hint": eg.emit_lean_calc(lhs, rhs) if eq else None,
             "stats": stats,
         }
+
+    if name == "lean_forge_collimator":
+        mode = str(arguments["mode"])
+        if mode == "lock":
+            return StatementLock.from_source(str(arguments["source"])).to_dict()
+        if mode == "verify_lock":
+            return verify_statement_lock(arguments["lock"], str(arguments["source"])).to_dict()
+        if mode == "collimator":
+            return run_collimator(
+                str(arguments["source"]),
+                harness_source=str(arguments.get("harness_source", "")),
+                target_decls=arguments.get("target_decls"),
+                max_mutants=int(arguments.get("max_mutants", 12)),
+            ).to_dict()
+        if mode == "witness_audit":
+            return audit_witnesses(
+                str(arguments["source"]),
+                witness_source=arguments.get("harness_source"),
+            ).to_dict()
+        if mode == "faithfulness":
+            return compute_faithfulness_graph(
+                arguments["modules"],
+                arguments.get("imports", {}),
+            ).to_dict()
+        raise ValueError(f"Unknown collimator mode: {mode!r}")
 
     raise KeyError(f"Unknown tool: {name}")
 

@@ -54,6 +54,13 @@ _FORBIDDEN_AXIOM_SUBSTRINGS: Tuple[str, ...] = (
 )
 
 
+def _safe_is_file(path: Path) -> bool:
+    try:
+        return path.is_file()
+    except OSError:
+        return False
+
+
 def resolve_lean_binaries(
     lean_bin: str = "lean",
     leanchecker_bin: str = "leanchecker",
@@ -64,12 +71,12 @@ def resolve_lean_binaries(
     def _resolve_one(name: str) -> Optional[str]:
         if os.path.isabs(name) or "/" in name:
             p = Path(name)
-            return str(p) if p.is_file() else None
+            return str(p) if _safe_is_file(p) else None
         found = shutil.which(name)
         if found:
             return found
         cand = elan_dir / name
-        if cand.is_file():
+        if _safe_is_file(cand):
             return str(cand)
         return None
 

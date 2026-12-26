@@ -1,4 +1,4 @@
-# lean-forge v1.1.0
+# lean-forge v1.2.0
 
 **Standalone, zero-dependency Lean 4 formal-verification toolkit** for catching specification cheating and vacuity, auditing compiled Lean `.olean` environments, accelerating multi-file verification, and producing clean-room release bundles.
 
@@ -22,6 +22,7 @@ Formal-verification pipelines — especially those pairing Lean 4 with automated
 | `lean_forge.env_audit` | Post-elaboration Lean `Environment` constant walker (inspects compiled `.olean` binaries for transitive `sorryAx`, `ofReduceBool`/`trustCompiler`, custom axioms, `opaque`/`unsafe`/`extern`, and spoofed toolchain modules) plus topological multi-file `LEAN_PATH` dependency resolution. |
 | `lean_forge.verify` | Fail-closed `LeanVerifier` (`lean -DwarningAsError=true` + `leanchecker --fresh` + compiled `Environment` walk + `#print axioms`), topological-wave `ParallelLeanPool`, and `PersistentLeanServer` (warm in-RAM LSP verification in ~5 ms/theorem). |
 | `lean_forge.accel` | Dependency-free `MacroPrefixTrie` (alpha-invariant goal-signature tactic caching & identifier prefix autocomplete) and `RewriteEGraph` (β-NF algebraic equality saturation emitting Lean 4 `rw`/`calc` hints). |
+| `lean_forge.multi_kernel` | Six-kernel paranoid proof replay (`Lean default`, `Lean paranoid`, independent Rust `nanoda`, verified `lean4lean`, formally verified `con-leche` + Rust `con-ron`) over `leanexport` NDJSON proof cones, plus `lake comparator` frozen `Challenge.lean` judging. |
 | `lean_forge.bundle` | One-command multi-file clean-room release bundler generating `VERIFICATION_MANIFEST.json` + `VERIFICATION_SUMMARY.md` (with `Env Audit` column) and SHA-256 tamper verification. |
 
 ---

@@ -28,6 +28,11 @@ from .audit import (
     run_poisoned_corpus_self_test,
     verify_tdb_lockfile,
 )
+from .benchmark_audit import (
+    audit_benchmark_directory,
+    render_scorecard_markdown,
+    write_scorecard_outputs,
+)
 from .bundle import bundle_directory, discover_lean_files, verify_manifest
 from .env_audit import audit_file_environment
 from .golden_collimator import (
@@ -37,6 +42,12 @@ from .golden_collimator import (
     compute_faithfulness_graph,
     run_collimator,
     verify_statement_lock,
+)
+from .multi_kernel import (
+    run_challenge_comparator,
+    verify_export_multi_kernel,
+    verify_file_multi_kernel,
+    verify_module_multi_kernel,
 )
 from .verify import LeanVerifier, ParallelLeanPool, PersistentLeanServer
 
@@ -524,6 +535,104 @@ def _cmd_faithfulness(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_multikernel(args: argparse.Namespace) -> int:
+    if args.from_export:
+        rep = verify_export_multi_kernel(
+            args.from_export,
+            target_module=args.module or "<export>",
+            target_constants=args.constant,
+            lake_dir=args.lake_dir,
+            toolchain_spec=args.toolchain,
+            paranoid=not args.no_paranoid,
+            use_sandbox=args.sandbox,
+            timeout_s=args.timeout,
+        )
+    elif args.lake_dir and args.module:
+        rep = verify_module_multi_kernel(
+            args.module,
+            lake_dir=args.lake_dir,
+            target_constants=args.constant,
+            source_path=args.file,
+            paranoid=not args.no_paranoid,
+            use_sandbox=args.sandbox,
+            run_static_audit=not args.no_static_audit,
+            keep_export_path=args.keep_export,
+            timeout_s=args.timeout,
+        )
+    elif args.file:
+        rep = verify_file_multi_kernel(
+            args.file,
+            module_name=args.module,
+            target_constants=args.constant,
+            toolchain_spec=args.toolchain,
+            paranoid=not args.no_paranoid,
+            strict_warnings=not args.no_strict_warnings,
+            run_static_audit=not args.no_static_audit,
+            use_sandbox=args.sandbox,
+            timeout_s=args.timeout,
+        )
+    else:
+        print("Pass a .lean file, --from-export, or --lake-dir + --module.", file=sys.stderr)
+        return 2
+
+    if args.json:
+        print(json.dumps(rep.to_dict(), indent=2))
+    else:
+        status = "PASS" if rep.ok else "FAIL"
+        print(
+            f"[{status}] {rep.target_module} ({len(rep.passed_kernels)}/{len(rep.kernels)} kernels passed, "
+            f"{rep.elapsed_ms:.0f} ms, axioms={list(rep.axioms_used)})"
+        )
+        for kname, kv in rep.kernels.items():
+            dc = f" ({kv.declarations_checked} decls)" if kv.declarations_checked is not None else ""
+            print(f"  - {kname}: {kv.judgement}{dc}")
+        for err in rep.errors:
+            print(f"  ! {err}")
+    return 0 if rep.ok else 1
+
+
+def _cmd_comparator(args: argparse.Namespace) -> int:
+    rep = run_challenge_comparator(
+        args.challenge_module,
+        args.solution_module,
+        args.theorem,
+        lake_dir=args.lake_dir,
+        paranoid=not args.no_paranoid,
+        use_sandbox=args.sandbox,
+        timeout_s=args.timeout,
+    )
+    if args.json:
+        print(json.dumps(rep.to_dict(), indent=2))
+    else:
+        status = "PASS" if rep.ok else "FAIL"
+        print(
+            f"[{status}] comparator {rep.solution_module} vs {rep.challenge_module} "
+            f"({len(rep.theorems)} theorems, {rep.elapsed_ms:.0f} ms, axioms={list(rep.axioms_used)})"
+        )
+        for kname, kv in rep.kernels.items():
+            print(f"  - {kname}: {kv.judgement}")
+        for err in rep.errors:
+            print(f"  ! {err}")
+    return 0 if rep.ok else 1
+
+
+def _cmd_benchmark_audit(args: argparse.Namespace) -> int:
+    sc = audit_benchmark_directory(
+        args.target,
+        max_files=args.max_files,
+        live_verify=args.live_verify,
+        run_multi_kernel=args.multi_kernel,
+        timeout_s=args.timeout,
+    )
+    if args.json_out or args.md_out:
+        write_scorecard_outputs(sc, json_out=args.json_out, md_out=args.md_out)
+    if args.json:
+        print(json.dumps(sc.to_dict(), indent=2))
+    else:
+        print(render_scorecard_markdown(sc))
+    return 0 if sc.flagged_files == 0 else 1
+
+
 def _cmd_bench(args: argparse.Namespace) -> int:
     data = run_benchmark()
     if args.json:
@@ -657,6 +766,47 @@ def build_parser() -> argparse.ArgumentParser:
     p_faith.add_argument("--pinnacle", action="append", help="Override pinnacle module(s) (repeatable)")
     p_faith.add_argument("--json", action="store_true", help="Output JSON")
     p_faith.set_defaults(func=_cmd_faithfulness)
+
+    p_mk = sub.add_parser(
+        "multikernel",
+        help="Replay a Lean 4 file, module, or NDJSON export across all 6 independent kernels (nanoda, lean4lean, con-leche, con-ron, paranoid, default)",
+    )
+    p_mk.add_argument("file", nargs="?", help="Standalone .lean file (or source file for static audit alongside --lake-dir/--module)")
+    p_mk.add_argument("--lake-dir", help="Lake project directory")
+    p_mk.add_argument("--module", help="Dotted Lean module name")
+    p_mk.add_argument("--constant", action="append", help="Scope leanexport to specific theorem/constant name(s) (repeatable)")
+    p_mk.add_argument("--from-export", help="Verify an existing leanexport NDJSON file directly")
+    p_mk.add_argument("--keep-export", help="Save generated NDJSON export to this path")
+    p_mk.add_argument("--toolchain", help="Explicit Lean toolchain spec or prefix directory")
+    p_mk.add_argument("--no-paranoid", action="store_true", help="Run default Lean kernel only")
+    p_mk.add_argument("--no-static-audit", action="store_true", help="Skip static hostile audit before export")
+    p_mk.add_argument("--no-strict-warnings", action="store_true", help="Disable -DwarningAsError=true for standalone compile")
+    p_mk.add_argument("--sandbox", action="store_true", help="Use bwrap sandbox (Linux only)")
+    p_mk.add_argument("--timeout", type=float, default=600.0, help="Timeout in seconds")
+    p_mk.add_argument("--json", action="store_true", help="Output JSON")
+    p_mk.set_defaults(func=_cmd_multikernel)
+
+    p_cmp = sub.add_parser("comparator", help="Judge a solution module against a frozen Challenge module across all 6 kernels")
+    p_cmp.add_argument("--lake-dir", required=True, help="Lake project directory")
+    p_cmp.add_argument("--challenge-module", required=True, help="Trusted Challenge module name")
+    p_cmp.add_argument("--solution-module", required=True, help="Untrusted Solution module name")
+    p_cmp.add_argument("--theorem", action="append", required=True, help="Theorem name(s) to compare (repeatable)")
+    p_cmp.add_argument("--no-paranoid", action="store_true", help="Run default kernel only")
+    p_cmp.add_argument("--sandbox", action="store_true", help="Use bwrap sandbox (Linux only)")
+    p_cmp.add_argument("--timeout", type=float, default=600.0, help="Timeout in seconds")
+    p_cmp.add_argument("--json", action="store_true", help="Output JSON")
+    p_cmp.set_defaults(func=_cmd_comparator)
+
+    p_ba = sub.add_parser("benchmark-audit", help="Audit a directory of Lean 4 files and emit a JSON/Markdown spec-vacuity scorecard")
+    p_ba.add_argument("target", help="Directory containing Lean 4 files (e.g. miniF2F, PutnamBench, lean/)")
+    p_ba.add_argument("--max-files", type=int, default=None, help="Optional cap on number of files to audit")
+    p_ba.add_argument("--live-verify", action="store_true", help="Also run live lean + leanchecker verification when available")
+    p_ba.add_argument("--multi-kernel", action="store_true", help="Also run multi-kernel replay when leanexport is available")
+    p_ba.add_argument("--timeout", type=float, default=120.0, help="Per-file timeout in seconds")
+    p_ba.add_argument("--json-out", default=None, help="Write machine-readable JSON scorecard to path")
+    p_ba.add_argument("--md-out", default=None, help="Write Markdown scorecard table to path")
+    p_ba.add_argument("--json", action="store_true", help="Print JSON scorecard to stdout")
+    p_ba.set_defaults(func=_cmd_benchmark_audit)
 
     p_bench = sub.add_parser("bench", help="Run audit, trie, e-graph, and live Lean verification benchmark")
     p_bench.add_argument("--json", action="store_true", help="Output JSON")

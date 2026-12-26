@@ -36,6 +36,12 @@ from .golden_collimator import (
     run_collimator,
     verify_statement_lock,
 )
+from .multi_kernel import (
+    run_challenge_comparator,
+    verify_file_multi_kernel,
+    verify_module_multi_kernel,
+    verify_source_multi_kernel,
+)
 from .verify import LeanVerifier
 
 SERVER_INFO: Dict[str, str] = {
@@ -153,6 +159,30 @@ TOOLS: List[Dict[str, Any]] = [
                 "imports": {"type": "object"},
             },
             "required": ["mode"],
+        },
+    },
+    {
+        "name": "lean_forge_multikernel",
+        "description": "Replay Lean 4 source, file, or Lake module across all 6 independent kernels (Lean default, Lean paranoid, nanoda Rust, lean4lean, con-leche, con-ron) or run frozen Challenge.lean comparator.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "mode": {
+                    "type": "string",
+                    "enum": ["source", "file", "module", "comparator"],
+                    "default": "source",
+                },
+                "source": {"type": "string"},
+                "path": {"type": "string"},
+                "lake_dir": {"type": "string"},
+                "module_name": {"type": "string"},
+                "target_constants": {"type": "array", "items": {"type": "string"}},
+                "challenge_module": {"type": "string"},
+                "solution_module": {"type": "string"},
+                "theorems": {"type": "array", "items": {"type": "string"}},
+                "paranoid": {"type": "boolean", "default": True},
+                "timeout_s": {"type": "number", "default": 300.0},
+            },
         },
     },
 ]
@@ -314,6 +344,46 @@ def call_tool(name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
                 arguments.get("imports", {}),
             ).to_dict()
         raise ValueError(f"Unknown collimator mode: {mode!r}")
+
+    if name == "lean_forge_multikernel":
+        mode = str(arguments.get("mode", "source"))
+        paranoid = bool(arguments.get("paranoid", True))
+        timeout_s = float(arguments.get("timeout_s", 300.0))
+        if mode == "source":
+            return verify_source_multi_kernel(
+                str(arguments["source"]),
+                module_name=str(arguments.get("module_name", "LeanForgeInline")),
+                target_constants=arguments.get("target_constants"),
+                paranoid=paranoid,
+                timeout_s=timeout_s,
+            ).to_dict()
+        if mode == "file":
+            return verify_file_multi_kernel(
+                str(arguments["path"]),
+                module_name=arguments.get("module_name"),
+                target_constants=arguments.get("target_constants"),
+                paranoid=paranoid,
+                timeout_s=timeout_s,
+            ).to_dict()
+        if mode == "module":
+            return verify_module_multi_kernel(
+                str(arguments["module_name"]),
+                lake_dir=str(arguments["lake_dir"]),
+                target_constants=arguments.get("target_constants"),
+                source_path=arguments.get("path"),
+                paranoid=paranoid,
+                timeout_s=timeout_s,
+            ).to_dict()
+        if mode == "comparator":
+            return run_challenge_comparator(
+                str(arguments["challenge_module"]),
+                str(arguments["solution_module"]),
+                arguments["theorems"],
+                lake_dir=str(arguments["lake_dir"]),
+                paranoid=paranoid,
+                timeout_s=timeout_s,
+            ).to_dict()
+        raise ValueError(f"Unknown multikernel mode: {mode!r}")
 
     raise KeyError(f"Unknown tool: {name}")
 

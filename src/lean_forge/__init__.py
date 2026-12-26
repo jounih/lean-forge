@@ -41,6 +41,13 @@ from .audit import (
     strip_lean_comments_and_strings,
     verify_tdb_lockfile,
 )
+from .benchmark_audit import (
+    BenchmarkAuditScorecard,
+    FileBenchmarkEntry,
+    audit_benchmark_directory,
+    render_scorecard_markdown,
+    write_scorecard_outputs,
+)
 from .bms_budget import (
     BMSBudgetCertificate,
     BMSDescentStep,
@@ -103,6 +110,20 @@ from .golden_collimator import (
     run_collimator,
     verify_statement_lock,
 )
+from .multi_kernel import (
+    ALL_KERNEL_NAMES,
+    ComparatorReport,
+    KernelVerdict,
+    MultiKernelReport,
+    discover_kernel_binaries,
+    export_module_ndjson,
+    resolve_toolchain_dir,
+    run_challenge_comparator,
+    verify_export_multi_kernel,
+    verify_file_multi_kernel,
+    verify_module_multi_kernel,
+    verify_source_multi_kernel,
+)
 from .portability import (
     PORTABILITY_CLEAN_CONTROLS,
     PORTABILITY_CORPUS,
@@ -126,7 +147,7 @@ from .verify import (
     verify_file,
 )
 
-__version__ = "1.1.0"
+__version__ = "1.2.0"
 
 __all__ = [
     "__version__",
@@ -147,6 +168,12 @@ __all__ = [
     "sha256_text",
     "strip_lean_comments_and_strings",
     "verify_tdb_lockfile",
+    # benchmark_audit
+    "BenchmarkAuditScorecard",
+    "FileBenchmarkEntry",
+    "audit_benchmark_directory",
+    "render_scorecard_markdown",
+    "write_scorecard_outputs",
     # bms_budget
     "BMSBudgetCertificate",
     "BMSDescentStep",
@@ -191,6 +218,19 @@ __all__ = [
     "generate_hypothesis_mutants",
     "run_collimator",
     "verify_statement_lock",
+    # multi_kernel
+    "ALL_KERNEL_NAMES",
+    "ComparatorReport",
+    "KernelVerdict",
+    "MultiKernelReport",
+    "discover_kernel_binaries",
+    "export_module_ndjson",
+    "resolve_toolchain_dir",
+    "run_challenge_comparator",
+    "verify_export_multi_kernel",
+    "verify_file_multi_kernel",
+    "verify_module_multi_kernel",
+    "verify_source_multi_kernel",
     # portability
     "PORTABILITY_CLEAN_CONTROLS",
     "PORTABILITY_CORPUS",
